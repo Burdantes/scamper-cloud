@@ -19,7 +19,7 @@ from collections import Counter
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Iterator, Any
+from typing import Any, Callable, Iterable, Iterator
 
 
 MEASUREMENT_COMMANDS = {
@@ -230,6 +230,40 @@ def summarize_json_lines(lines: Iterable[str], measurement: str) -> dict[str, An
     }
 
 
+# Return codes for decoded output that is unusable although every process
+# exited 0. Shared by single-shot and chunked measurements so a chunk is held to
+# the same standard as a whole-measurement file.
+UNPARSEABLE_OUTPUT = 64
+MISSING_RR_FLAG = 65
+DESTINATION_COUNT_MISMATCH = 66
+UNEXPECTED_ADDRESS_FAMILY = 67
+
+
+def decoded_result_problems(
+    measurement: str, summary: dict[str, Any] | None, target_count: int
+) -> tuple[int, list[str]]:
+    """The first failing return code and every problem with a decoded result."""
+    if summary is None:
+        return UNPARSEABLE_OUTPUT, ["decoded output could not be parsed"]
+    problems: list[tuple[int, str]] = []
+    if measurement == "rr" and not summary.get("record_route_requested_records"):
+        problems.append((MISSING_RR_FLAG, "decoded RR results do not contain the v4rr flag"))
+    decoded_destinations = summary.get("destination_count")
+    if decoded_destinations != target_count:
+        problems.append((DESTINATION_COUNT_MISMATCH,
+                         "decoded destination count does not match target count: "
+                         f"{decoded_destinations} != {target_count}"))
+    expected_family = f"ipv{MEASUREMENT_FAMILIES[measurement]}"
+    unexpected = set(summary.get("destination_address_families", {})) - {expected_family}
+    if unexpected:
+        problems.append((UNEXPECTED_ADDRESS_FAMILY,
+                         "decoded destinations contain unexpected address families: "
+                         + ", ".join(sorted(unexpected))))
+    if not problems:
+        return 0, []
+    return problems[0][0], [message for _code, message in problems]
+
+
 def convert_and_summarize(
     warts_path: Path, measurement: str, stderr_path: Path
 ) -> tuple[int, str, dict[str, Any] | None]:
@@ -372,19 +406,56 @@ def completed_chunk_indices_from_names(names: Iterable[str], fingerprint: str) -
     return done
 
 
-def list_committed_chunk_objects(prefix_uri: str) -> list[str]:
-    """Commit-marker object names below gs://bucket/prefix, recursively.
+def list_chunk_objects(prefix_uri: str) -> list[Any]:
+    """Every object below gs://bucket/prefix, recursively, with its size.
 
     Uses the worker's upload.py credentials, the same ones its uploads use.
     """
     from upload import storage_client  # shipped next to this script on every worker
 
     bucket, _, prefix = prefix_uri.removeprefix("gs://").partition("/")
-    return [
-        blob.name
-        for blob in storage_client().list_blobs(bucket, prefix=prefix)
-        if CHUNK_MARKER.search(blob.name)
-    ]
+    return list(storage_client().list_blobs(bucket, prefix=prefix))
+
+
+def validated_completed_chunks(
+    object_sizes: dict[str, int],
+    read_marker: Callable[[str], dict[str, Any]],
+    fingerprint: str,
+) -> set[int]:
+    """Chunks of this plan with a commit marker that checks out.
+
+    A marker's name is not proof. Before 2026-12 a failed chunk's metadata could
+    reach the bucket under the marker name through the worker's final upload, so
+    a marker counts only if it records success for this plan and chunk and its
+    raw warts sits beside it, non-empty. Anything else is measured again.
+    """
+    done: set[int] = set()
+    for name in sorted(object_sizes):
+        match = CHUNK_MARKER.search(name)
+        if not match or match.group("plan") != fingerprint:
+            continue
+        index = int(match.group("index"))
+        if index in done:
+            continue
+        warts = name.removesuffix(".metadata.json") + ".warts"
+        if object_sizes.get(warts, 0) <= 0:
+            print(f"CHUNK_MARKER_REJECTED {name}: no data object {warts}", flush=True)
+            continue
+        try:
+            marker = read_marker(name)
+            accepted = (
+                marker.get("return_code") == 0
+                and marker.get("plan_fingerprint") == fingerprint
+                and marker.get("chunk") == index
+            )
+        except Exception as error:  # unreadable or not JSON
+            print(f"CHUNK_MARKER_REJECTED {name}: {type(error).__name__}: {error}", flush=True)
+            continue
+        if not accepted:
+            print(f"CHUNK_MARKER_REJECTED {name}: return_code={marker.get('return_code')}", flush=True)
+            continue
+        done.add(index)
+    return done
 
 
 def bucket_completed_chunks(prefix_uri: str, fingerprint: str) -> set[int]:
@@ -394,11 +465,15 @@ def bucket_completed_chunks(prefix_uri: str, fingerprint: str) -> set[int]:
     safe, skipping a chunk that is not really in the bucket is not.
     """
     try:
-        names = list_committed_chunk_objects(prefix_uri)
+        blobs = {blob.name: blob for blob in list_chunk_objects(prefix_uri)}
     except Exception as error:  # credentials, network, library
         print(f"CHUNK_RESUME_UNAVAILABLE {prefix_uri}: {type(error).__name__}: {error}", flush=True)
         return set()
-    done = completed_chunk_indices_from_names(names, fingerprint)
+    done = validated_completed_chunks(
+        {name: blob.size or 0 for name, blob in blobs.items()},
+        lambda name: json.loads(blobs[name].download_as_text()),
+        fingerprint,
+    )
     print(f"CHUNK_RESUME {prefix_uri} plan={fingerprint} committed={sorted(done)}", flush=True)
     return done
 
@@ -568,7 +643,12 @@ def run_measurement_in_chunks(
         stem = f"{measurement}{plan}.part-{index:05d}"
         warts_path = artifact_path(output_prefix, f"{stem}.warts")
         jsonl_path = artifact_path(output_prefix, f"{stem}.jsonl.gz")
+        # The commit marker. Only a chunk that succeeded is ever written under
+        # this name; a failure's record goes to failed_path instead, so neither
+        # the checkpoint nor the worker's final "upload every <prefix>.* file"
+        # step can publish it as a marker.
         metadata_path = artifact_path(output_prefix, f"{stem}.metadata.json")
+        failed_path = artifact_path(output_prefix, f"{stem}.failed.json")
         stderr_path = artifact_path(output_prefix, f"{stem}.converter-stderr.tmp")
 
         command = measurement_command(
@@ -607,51 +687,69 @@ def run_measurement_in_chunks(
             # What this chunk actually probed; scamper-analysis requires it.
             "shuffled_target_sha256": sha256_file(chunk_targets),
         }
-        chunk_succeeded = completed_run.returncode == 0 and converter_code == 0
+        validation_code, problems = 0, []
+        if completed_run.returncode == 0 and converter_code == 0:
+            validation_code, problems = decoded_result_problems(
+                measurement, summary, record["targets"]
+            )
+        chunk_succeeded = (
+            completed_run.returncode == 0 and converter_code == 0 and validation_code == 0
+        )
         # The fields scamper-analysis validates on every traceroute input, so a
         # chunk is checked exactly like a single-shot measurement file.
         record.update(
             measurement=measurement,
             address_family=MEASUREMENT_FAMILIES[measurement],
             target_count=record["targets"],
-            return_code=completed_run.returncode or converter_code,
+            return_code=completed_run.returncode or converter_code or validation_code,
+            validation_problems=problems,
         )
-        metadata_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
         results.append(record)
-        if checkpoint_command:
-            # The metadata is the commit marker, so it is uploaded last and only
-            # when the chunk actually succeeded. A failed chunk leaves its JSONL
-            # behind for inspection but stays eligible for re-measurement.
-            # Raw warts first (what mapping reads), metadata last: it is the
-            # commit marker. JSONL is only this worker's validation step and is
-            # not uploaded, which would double the egress for no reader.
-            artifacts = (warts_path, metadata_path) if chunk_succeeded else (warts_path,)
-            if not chunk_succeeded:
-                print(
-                    f"CHUNK_INCOMPLETE[{measurement}]={index} scamper={completed_run.returncode} "
-                    f"converter={converter_code}; not committing, it will be retried",
-                    flush=True,
-                )
-            for artifact in artifacts:
-                if not artifact.is_file() or artifact.stat().st_size == 0:
-                    if not chunk_succeeded:
-                        continue  # nothing to keep for inspection
-                    raise RuntimeError(f"cannot upload missing chunk artifact: {artifact}")
-                values = {
-                    "artifact": str(artifact),
-                    "artifact_name": artifact.name,
-                    "measurement": measurement,
-                    "output_prefix": str(output_prefix),
-                }
-                subprocess.run([a.format_map(values) for a in checkpoint_command], check=True)
+        record_path = metadata_path if chunk_succeeded else failed_path
+
+        def checkpoint(artifact: Path) -> None:
+            values = {
+                "artifact": str(artifact),
+                "artifact_name": artifact.name,
+                "measurement": measurement,
+                "output_prefix": str(output_prefix),
+            }
+            subprocess.run([a.format_map(values) for a in checkpoint_command], check=True)
+
+        if not checkpoint_command:
+            record_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        elif chunk_succeeded:
+            # Raw warts first (what mapping reads), then the marker. The marker
+            # is written only once its data is in the bucket, so an interrupted
+            # upload leaves no marker on disk for anything to publish. JSONL is
+            # only this worker's validation step and is not uploaded, which
+            # would double the egress for no reader.
+            if not warts_path.is_file() or warts_path.stat().st_size == 0:
+                raise RuntimeError(f"cannot upload missing chunk artifact: {warts_path}")
+            checkpoint(warts_path)
+            record_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+            checkpoint(record_path)
+        else:
+            # Kept for inspection under non-marker names; the chunk stays
+            # eligible for re-measurement.
+            print(
+                f"CHUNK_INCOMPLETE[{measurement}]={index} scamper={completed_run.returncode} "
+                f"converter={converter_code} validation={validation_code}; "
+                "not committing, it will be retried",
+                flush=True,
+            )
+            record_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+            for artifact in (warts_path, record_path):
+                if artifact.is_file() and artifact.stat().st_size > 0:
+                    checkpoint(artifact)
         if checkpoint_command:
             # Uploaded (and, if it succeeded, committed): drop the local copies so
             # the worker's final "upload every <prefix>.* file" step does not send
             # them again and the disk does not fill over a multi-day run.
             warts_path.unlink(missing_ok=True)
             jsonl_path.unlink(missing_ok=True)
+            record_path.unlink(missing_ok=True)
             if chunk_succeeded:
-                metadata_path.unlink(missing_ok=True)
                 chunk_targets.unlink(missing_ok=True)
         print(
             f"CHUNK_COMPLETE[{measurement}]={index}/{len(chunks)} "
@@ -660,7 +758,7 @@ def run_measurement_in_chunks(
         )
     committed = sum(
         1 for r in results
-        if r.get("skipped") or (r.get("scamper_return_code") == 0 and r.get("converter_return_code") == 0)
+        if r.get("skipped") or r.get("return_code") == 0
     )
     return {
         "chunked": True,
@@ -724,30 +822,13 @@ def run_measurement(
         ) = convert_and_summarize(warts_path, measurement, converter_stderr_path)
 
     return_code = completed.returncode or converter_return_code or 0
-    if measurement == "rr" and parsed_summary is not None:
-        if parsed_summary["record_route_requested_records"] == 0:
-            return_code = return_code or 65
-            converter_stderr = (
-                converter_stderr + "; " if converter_stderr else ""
-            ) + "decoded RR results do not contain the v4rr flag"
     if parsed_summary is not None:
-        decoded_destinations = parsed_summary["destination_count"]
-        if decoded_destinations != target_count:
-            return_code = return_code or 66
-            converter_stderr = (converter_stderr + "; " if converter_stderr else "") + (
-                "decoded destination count does not match target count: "
-                f"{decoded_destinations} != {target_count}"
-            )
-        expected_family = f"ipv{MEASUREMENT_FAMILIES[measurement]}"
-        unexpected_families = set(
-            parsed_summary.get("destination_address_families", {})
-        ) - {expected_family}
-        if unexpected_families:
-            return_code = return_code or 67
-            converter_stderr = (converter_stderr + "; " if converter_stderr else "") + (
-                "decoded destinations contain unexpected address families: "
-                + ", ".join(sorted(unexpected_families))
-            )
+        validation_code, problems = decoded_result_problems(
+            measurement, parsed_summary, target_count
+        )
+        return_code = return_code or validation_code
+        if problems:
+            converter_stderr = "; ".join(filter(None, [converter_stderr, *problems]))
 
     metadata = {
         **common_metadata,

@@ -93,7 +93,7 @@ def test_each_chunk_is_uploaded_as_it_completes(tmp_path: Path, monkeypatch) -> 
     def fake_convert(warts_path, jsonl_path, measurement, stderr_path):
         with gzip.open(jsonl_path, "wt", encoding="utf-8") as handle:
             handle.write('{"type":"trace"}\n')
-        return 0, "", {"records": 1}
+        return 0, "", _summary_for(warts_path, measurement)
 
     monkeypatch.setattr(rc.subprocess, "run", fake_run)
     monkeypatch.setattr(rc, "convert_chunk_to_jsonl", fake_convert)
@@ -152,8 +152,7 @@ def test_chunk_metadata_records_what_the_chunk_covered(tmp_path: Path, monkeypat
         return Result()
 
     monkeypatch.setattr(rc.subprocess, "run", fake_run)
-    monkeypatch.setattr(rc, "convert_chunk_to_jsonl",
-                        lambda w, j, m, s: (gzip.open(j, "wt").close(), (0, "", None))[1])
+    monkeypatch.setattr(rc, "convert_chunk_to_jsonl", _valid_convert)
     rc.run_measurement_in_chunks(
         "trace", shuffled_path=shuffled, output_prefix=tmp_path / "out",
         rate_pps=1000, rr_timeout_seconds=2.0, payload_text=None,
@@ -258,7 +257,7 @@ def _ok_run(command, check=False, **kwargs):
 def _ok_convert(warts_path, jsonl_path, measurement, stderr_path):
     with gzip.open(jsonl_path, "wt", encoding="utf-8") as handle:
         handle.write('{"type":"trace"}\n')
-    return 0, "", {"records": 1}
+    return 0, "", _summary_for(warts_path, measurement)
 
 
 def test_committed_chunks_leave_nothing_behind_to_reupload(tmp_path: Path, monkeypatch) -> None:
@@ -416,8 +415,13 @@ def test_a_chunked_run_asks_the_bucket_which_chunks_are_done(tmp_path: Path, mon
 
     monkeypatch.setattr(rc, "chunk_plan", spy_plan)
     # Chunk 2 of this exact plan is already committed in the bucket.
-    monkeypatch.setattr(rc, "list_committed_chunk_objects", lambda uri: (asked.append(uri), [
-        f"runs/x/nodes/r/old/old.trace.plan-{plan['fingerprint']}.part-00002.metadata.json"])[1])
+    def listing(uri):
+        asked.append(uri)
+        stem = f"runs/x/nodes/r/old/old.trace.plan-{plan['fingerprint']}.part-00002"
+        marker = {"return_code": 0, "plan_fingerprint": plan["fingerprint"], "chunk": 2}
+        return [_Blob(f"{stem}.warts", 5, ""), _Blob(f"{stem}.metadata.json", 9, json.dumps(marker))]
+
+    monkeypatch.setattr(rc, "list_chunk_objects", listing)
     rc.main([
         "--trace-targets", str(targets), "--rr-targets", str(targets),
         "--trace-target-source", "test", "--trace-target-version", "v1",
@@ -434,10 +438,18 @@ def test_a_chunked_run_asks_the_bucket_which_chunks_are_done(tmp_path: Path, mon
     ]
 
 
+class _Blob:
+    def __init__(self, name: str, size: int, text: str) -> None:
+        self.name, self.size, self._text = name, size, text
+
+    def download_as_text(self) -> str:
+        return self._text
+
+
 def test_an_unreadable_bucket_means_measuring_everything(monkeypatch) -> None:
     def broken(prefix_uri: str):
         raise PermissionError("403")
-    monkeypatch.setattr(rc, "list_committed_chunk_objects", broken)
+    monkeypatch.setattr(rc, "list_chunk_objects", broken)
     assert rc.bucket_completed_chunks("gs://b/p/", "aaaaaaaaaaaa") == set()
 
 
@@ -559,3 +571,241 @@ def test_a_bad_line_still_writes_the_whole_jsonl_and_drops_only_the_summary(tmp_
     assert code == 0 and summary is None
     with gzip.open(tmp_path / "c.jsonl.gz", "rt", encoding="utf-8") as handle:
         assert sum(1 for _ in handle) == 101
+
+
+# --- Commit-marker integrity --------------------------------------------------
+# A chunk's <stem>.metadata.json is its commit marker: a resuming worker skips
+# any chunk whose marker it finds. Nothing that failed may ever be published
+# under that name, and a resume must check the marker before trusting it.
+
+
+def _summary_for(warts_path, measurement, *, count=None, family=None, rr_flag=True):
+    """A decoded summary matching the chunk's own targets, as the real converter gives."""
+    targets = Path(str(warts_path).removesuffix(".warts") + ".targets.txt")
+    n = sum(1 for _ in targets.open()) if count is None else count
+    fam = family or f"ipv{rc.MEASUREMENT_FAMILIES[measurement]}"
+    return {
+        "measurement": measurement, "record_count": n, "destination_count": n,
+        "destination_address_families": {fam: n} if n else {},
+        "record_route_requested_records": n if (measurement == "rr" and rr_flag) else 0,
+    }
+
+
+def _valid_convert(warts_path, jsonl_path, measurement, stderr_path):
+    gzip.open(jsonl_path, "wt").close()
+    return 0, "", _summary_for(warts_path, measurement)
+
+
+def _run_chunks(tmp_path, *, measurement="trace", count=2, checkpoint=None, completed=None,
+                fingerprint="aaaaaaaaaaaa"):
+    return rc.run_measurement_in_chunks(
+        measurement, shuffled_path=write_targets(tmp_path / "s.txt", count),
+        output_prefix=tmp_path / "out", rate_pps=1000, rr_timeout_seconds=2.0,
+        payload_text=None, chunk_size=2, completed=completed or set(),
+        checkpoint_command=checkpoint, fingerprint=fingerprint,
+    )
+
+
+def _markers(paths):
+    return sorted(p.name for p in paths if rc.CHUNK_MARKER.search(p.name))
+
+
+def _failing_scamper(command, check=False, **kwargs):
+    if command and command[0] != "upload":
+        Path(command[command.index("-o") + 1]).write_text("warts", encoding="utf-8")
+    class Result:
+        returncode = 7 if command and command[0] != "upload" else 0
+    return Result()
+
+
+def test_a_failed_chunk_leaves_no_marker_for_the_final_upload(tmp_path: Path, monkeypatch) -> None:
+    """The worker's final step uploads every <prefix>.* file left on disk.
+
+    A failed chunk used to leave its metadata.json behind; that upload turned it
+    into a commit marker and the next worker skipped the chunk unmeasured.
+    """
+    monkeypatch.setattr(rc.subprocess, "run", _failing_scamper)
+    monkeypatch.setattr(rc, "convert_chunk_to_jsonl", _valid_convert)
+
+    _run_chunks(tmp_path, checkpoint=["upload", "{artifact}"])
+
+    assert _markers(tmp_path.iterdir()) == []
+
+
+def test_a_failed_chunk_without_checkpointing_writes_diagnostics_not_a_marker(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(rc.subprocess, "run", _failing_scamper)
+    monkeypatch.setattr(rc, "convert_chunk_to_jsonl", _valid_convert)
+
+    _run_chunks(tmp_path)
+
+    assert _markers(tmp_path.iterdir()) == []
+    failed = json.loads((tmp_path / "out.trace.plan-aaaaaaaaaaaa.part-00001.failed.json").read_text())
+    assert failed["return_code"] == 7
+
+
+def test_an_interrupted_data_upload_leaves_no_marker(tmp_path: Path, monkeypatch) -> None:
+    """If the warts upload dies, the marker must not exist for anyone to publish."""
+    def run(command, check=False, **kwargs):
+        if command and command[0] == "upload":
+            raise rc.subprocess.CalledProcessError(1, command)
+        return _ok_run(command)
+
+    monkeypatch.setattr(rc.subprocess, "run", run)
+    monkeypatch.setattr(rc, "convert_chunk_to_jsonl", _valid_convert)
+
+    try:
+        _run_chunks(tmp_path, checkpoint=["upload", "{artifact}"])
+    except rc.subprocess.CalledProcessError:
+        pass
+    assert _markers(tmp_path.iterdir()) == []
+
+
+def _assert_not_committed(tmp_path, monkeypatch, convert, measurement="trace"):
+    uploads: list[str] = []
+
+    def run(command, check=False, **kwargs):
+        if command and command[0] == "upload":
+            uploads.append(Path(command[1]).name)
+        return _ok_run(command)
+
+    monkeypatch.setattr(rc.subprocess, "run", run)
+    monkeypatch.setattr(rc, "convert_chunk_to_jsonl", convert)
+    result = _run_chunks(tmp_path, measurement=measurement, checkpoint=["upload", "{artifact}"])
+    assert result["committed"] == 0
+    assert result["chunks"][0]["return_code"] != 0
+    assert _markers(Path(name) for name in uploads) == []
+    assert _markers(tmp_path.iterdir()) == []
+
+
+def test_a_zero_exit_converter_with_unparseable_output_is_not_committed(tmp_path, monkeypatch) -> None:
+    def convert(w, j, m, s):
+        gzip.open(j, "wt").close()
+        return 0, "", None  # what convert_chunk_to_jsonl returns on a JSON parse error
+    _assert_not_committed(tmp_path, monkeypatch, convert)
+
+
+def test_a_chunk_missing_destinations_is_not_committed(tmp_path, monkeypatch) -> None:
+    """e.g. 2026-10-12 Azure trace6: every probe failed to bind, scamper exited 0."""
+    def convert(w, j, m, s):
+        gzip.open(j, "wt").close()
+        return 0, "", _summary_for(w, m, count=0)
+    _assert_not_committed(tmp_path, monkeypatch, convert)
+
+
+def test_a_chunk_of_the_wrong_address_family_is_not_committed(tmp_path, monkeypatch) -> None:
+    def convert(w, j, m, s):
+        gzip.open(j, "wt").close()
+        return 0, "", _summary_for(w, m, family="ipv6")
+    _assert_not_committed(tmp_path, monkeypatch, convert)
+
+
+def test_an_rr_chunk_without_the_record_route_flag_is_not_committed(tmp_path, monkeypatch) -> None:
+    def convert(w, j, m, s):
+        gzip.open(j, "wt").close()
+        return 0, "", _summary_for(w, m, rr_flag=False)
+    _assert_not_committed(tmp_path, monkeypatch, convert, measurement="rr")
+
+
+def test_a_valid_chunk_is_still_committed(tmp_path: Path, monkeypatch) -> None:
+    uploads: list[str] = []
+
+    def run(command, check=False, **kwargs):
+        if command and command[0] == "upload":
+            uploads.append(Path(command[1]).name)
+        return _ok_run(command)
+
+    monkeypatch.setattr(rc.subprocess, "run", run)
+    monkeypatch.setattr(rc, "convert_chunk_to_jsonl", _valid_convert)
+    result = _run_chunks(tmp_path, measurement="rr", count=3, checkpoint=["upload", "{artifact}"])
+    assert result["committed"] == 2
+    assert uploads[-1] == "out.rr.plan-aaaaaaaaaaaa.part-00002.metadata.json"
+
+
+# --- Resume only trusts markers that check out --------------------------------
+
+PLAN = "aaaaaaaaaaaa"
+
+
+def _marker_name(index: int, node: str = "n1", plan: str = PLAN) -> str:
+    return f"runs/x/aws/nodes/r/{node}/out.trace.plan-{plan}.part-{index:05d}.metadata.json"
+
+
+def _warts_name(index: int, node: str = "n1", plan: str = PLAN) -> str:
+    return _marker_name(index, node, plan).removesuffix(".metadata.json") + ".warts"
+
+
+def test_resume_ignores_markers_that_record_a_failure() -> None:
+    """Markers published by the old final-upload bug carry the failing return code."""
+    objects = {_marker_name(1): 10, _warts_name(1): 5, _marker_name(2): 10, _warts_name(2): 5}
+    markers = {_marker_name(1): {"return_code": 0, "plan_fingerprint": PLAN, "chunk": 1},
+               _marker_name(2): {"return_code": 7, "plan_fingerprint": PLAN, "chunk": 2}}
+    assert rc.validated_completed_chunks(objects, markers.__getitem__, PLAN) == {1}
+
+
+def test_resume_ignores_markers_without_their_data() -> None:
+    objects = {_marker_name(1): 10, _marker_name(2): 10, _warts_name(2): 0}
+    ok = {"return_code": 0, "plan_fingerprint": PLAN}
+    assert rc.validated_completed_chunks(objects, lambda name: {**ok, "chunk": 1}, PLAN) == set()
+
+
+def test_resume_ignores_unreadable_markers_and_other_plans() -> None:
+    objects = {_marker_name(1): 10, _warts_name(1): 5,
+               _marker_name(2, plan="bbbbbbbbbbbb"): 10, _warts_name(2, plan="bbbbbbbbbbbb"): 5}
+
+    def read(name):
+        raise ValueError("not JSON")
+
+    assert rc.validated_completed_chunks(objects, read, PLAN) == set()
+
+
+def test_resume_accepts_one_good_marker_among_failed_attempts() -> None:
+    objects = {_marker_name(1, "old"): 10, _warts_name(1, "old"): 5,
+               _marker_name(1, "new"): 10, _warts_name(1, "new"): 5}
+    markers = {_marker_name(1, "old"): {"return_code": 7, "plan_fingerprint": PLAN, "chunk": 1},
+               _marker_name(1, "new"): {"return_code": 0, "plan_fingerprint": PLAN, "chunk": 1}}
+    assert rc.validated_completed_chunks(objects, markers.__getitem__, PLAN) == {1}
+
+
+def test_a_failed_chunk_is_measured_again_after_final_upload_and_resume(tmp_path: Path, monkeypatch) -> None:
+    """Codex's reproduction, end to end: fail, publish everything, resume elsewhere."""
+    bucket: dict[str, bytes] = {}
+    measured: list[str] = []
+
+    def attempt(node: str, fail_chunk: int | None):
+        workdir = tmp_path / node
+        workdir.mkdir()
+        prefix = f"runs/x/aws/nodes/r/{node}"
+
+        def run(command, check=False, **kwargs):
+            if command and command[0] == "upload":
+                path = Path(command[1])
+                bucket[f"{prefix}/{path.name}"] = path.read_bytes()
+                class Ok:
+                    returncode = 0
+                return Ok()
+            targets = Path(command[command.index("-f") + 1]).name
+            measured.append(f"{node}:{targets}")
+            Path(command[command.index("-o") + 1]).write_text("warts", encoding="utf-8")
+            class Result:
+                returncode = 7 if fail_chunk and f"part-{fail_chunk:05d}" in targets else 0
+            return Result()
+
+        monkeypatch.setattr(rc.subprocess, "run", run)
+        monkeypatch.setattr(rc, "convert_chunk_to_jsonl", _valid_convert)
+        completed = rc.validated_completed_chunks(
+            {name: len(data) for name, data in bucket.items()},
+            lambda name: json.loads(bucket[name]), PLAN,
+        )
+        _run_chunks(workdir, count=4, checkpoint=["upload", "{artifact}"], completed=completed)
+        # The worker's final step: upload every <prefix>.* file still on disk.
+        for leftover in workdir.glob("out.*"):
+            bucket[f"{prefix}/{leftover.name}"] = leftover.read_bytes()
+
+    attempt("first", fail_chunk=2)
+    attempt("second", fail_chunk=None)
+
+    assert measured == [
+        "first:out.trace.plan-aaaaaaaaaaaa.part-00001.targets.txt",
+        "first:out.trace.plan-aaaaaaaaaaaa.part-00002.targets.txt",
+        "second:out.trace.plan-aaaaaaaaaaaa.part-00002.targets.txt",
+    ]

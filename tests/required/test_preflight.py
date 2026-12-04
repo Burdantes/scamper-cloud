@@ -34,9 +34,17 @@ def _targets(path: Path, family: int, count: int = 4) -> Path:
 
 
 def _ok_convert(warts_path, jsonl_path, measurement, stderr_path):
+    """A decoded summary matching the chunk's own targets, as the real converter gives."""
     with gzip.open(jsonl_path, "wt", encoding="utf-8") as handle:
         handle.write('{"type":"trace"}\n')
-    return 0, "", {"records": 1}
+    targets = Path(str(warts_path).removesuffix(".warts") + ".targets.txt")
+    count = sum(1 for _ in targets.open())
+    family = f"ipv{rc.MEASUREMENT_FAMILIES[measurement]}"
+    return 0, "", {
+        "destination_count": count,
+        "destination_address_families": {family: count},
+        "record_route_requested_records": count if measurement == "rr" else 0,
+    }
 
 
 def _fake_shuffle(source, destination, seed=None):
