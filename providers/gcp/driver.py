@@ -1171,11 +1171,16 @@ def get_instance_details(name, zone):
     )
 
 
-def verify_standard_network_tier(instances):
+def verify_network_tier(instances):
+    """Confirm every worker's external IPv4 is on the configured network tier.
+
+    The tier decides where traffic leaves Google's backbone, so it changes the
+    measured paths. A run must be uniformly on the tier its manifest records.
+    """
     configured_tier = str(settings.GCP_NETWORK_TIER).upper()
-    if configured_tier != "STANDARD":
+    if configured_tier not in ("STANDARD", "PREMIUM"):
         raise RuntimeError(
-            f"GCP network tier must be STANDARD for this campaign, got {configured_tier}"
+            f"GCP network tier must be STANDARD or PREMIUM, got {configured_tier}"
         )
 
     verified = {}
@@ -1190,13 +1195,13 @@ def verify_standard_network_tier(instances):
             raise RuntimeError(
                 f"GCP instance {name} in {zone} has no external access configuration"
             )
-        unexpected = [tier for tier in tiers if tier != "STANDARD"]
+        unexpected = [tier for tier in tiers if tier != configured_tier]
         if unexpected:
             raise RuntimeError(
-                f"GCP instance {name} in {zone} is not STANDARD network tier: {tiers}"
+                f"GCP instance {name} in {zone} is not {configured_tier} network tier: {tiers}"
             )
-        verified[name] = "STANDARD"
-        logging.info("Verified STANDARD network tier for %s in %s", name, zone)
+        verified[name] = configured_tier
+        logging.info("Verified %s network tier for %s in %s", configured_tier, name, zone)
     return verified
 
 
@@ -1442,7 +1447,7 @@ def run_gcp_scamper(
                 }
             )
         manifest_nodes_by_name = {node["node"]: node for node in manifest_nodes}
-        verified_network_tiers = verify_standard_network_tier(instances)
+        verified_network_tiers = verify_network_tier(instances)
         for node in manifest_nodes:
             node["network_tier"] = verified_network_tiers[node["node"]]
             node["ipv6_network_tier"] = (

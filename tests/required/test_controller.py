@@ -563,3 +563,52 @@ def test_every_launchable_provider_has_a_preflight_list() -> None:
 
     for provider in DRIVER_MODULES:
         assert provider in WORKER_ASSETS, f"{provider} has no worker asset list"
+
+
+def test_routing_tier_maps_to_each_provider_knob() -> None:
+    """standard/premium is one operator vocabulary over two provider settings."""
+    from controller import submit
+
+    expected = {
+        ("gcp", "standard"): "GCP_NETWORK_TIER=STANDARD",
+        ("gcp", "premium"): "GCP_NETWORK_TIER=PREMIUM",
+        ("azure", "standard"): "AZR_ROUTING_PREFERENCE=Internet",
+        ("azure", "premium"): "AZR_ROUTING_PREFERENCE=MicrosoftNetwork",
+    }
+    for (provider, tier), setting in expected.items():
+        args = argparse.Namespace(
+            provider=provider, run_id="r", worker_machine_type="size-x",
+            routing_tier=tier,
+        )
+        command = submit.systemd_command(args, ["cmd"])
+        assert f"--setenv={setting}" in command, (provider, tier, command)
+        # Applied after the wrapper sources the controller env file, which
+        # would otherwise reset the tier to the controller default.
+        env_index = command.index("/usr/bin/env")
+        assert setting in command[env_index:], (provider, tier)
+
+
+def test_routing_tier_omitted_leaves_controller_default() -> None:
+    from controller import submit
+
+    args = argparse.Namespace(provider="gcp", run_id="r", worker_machine_type="e2-micro")
+    joined = " ".join(submit.systemd_command(args, ["cmd"]))
+    assert "GCP_NETWORK_TIER" not in joined
+    assert "AZR_ROUTING_PREFERENCE" not in joined
+
+
+def test_routing_tier_is_refused_for_aws(tmp_path: Path) -> None:
+    """AWS has no routing-tier knob; accepting the flag would silently do nothing."""
+    import pytest
+
+    from controller import submit
+
+    targets = tmp_path / "t.txt"
+    targets.write_text("192.0.2.1\n")
+    with pytest.raises(SystemExit):
+        submit.main([
+            "--provider", "aws", "--run-id", "r", "--routing-tier", "premium",
+            "--trace-targets", str(targets), "--rr-targets", str(targets),
+            "--bucket", "b", "--do-not-probe-file", str(targets),
+            "--dry-run", "--allow-foreign-origin",
+        ])

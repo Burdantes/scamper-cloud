@@ -243,7 +243,7 @@ def test_run_gcp_scamper_continues_with_partial_region_coverage(
     monkeypatch.setattr(gcp, "delete_instances", lambda _instances: {"worker"})
     monkeypatch.setattr(gcp, "send_to_cloud_storage", lambda *args: None)
     monkeypatch.setattr(
-        gcp, "verify_standard_network_tier",
+        gcp, "verify_network_tier",
         lambda _instances: {"gcp-test-region-one-a": "STANDARD"},
     )
     monkeypatch.setattr(
@@ -271,7 +271,8 @@ def test_zones_in_regions_selects_only_requested_region() -> None:
     ]
 
 
-def test_verify_standard_network_tier_rejects_premium(monkeypatch) -> None:
+def test_verify_network_tier_rejects_instance_on_other_tier(monkeypatch) -> None:
+    monkeypatch.setattr(gcp.settings, "GCP_NETWORK_TIER", "STANDARD")
     monkeypatch.setattr(
         gcp,
         "get_instance_details",
@@ -281,18 +282,32 @@ def test_verify_standard_network_tier_rejects_premium(monkeypatch) -> None:
     )
 
     with pytest.raises(RuntimeError, match="not STANDARD"):
-        gcp.verify_standard_network_tier(
+        gcp.verify_network_tier(
             [("gcp-test-us-central1-a", "203.0.113.1", "us-central1-a")]
         )
 
 
-def test_verify_standard_network_tier_rejects_premium_configuration(
-    monkeypatch,
-) -> None:
+def test_verify_network_tier_accepts_configured_premium(monkeypatch) -> None:
+    """A Premium-tier comparison run must verify Premium, not refuse it."""
     monkeypatch.setattr(gcp.settings, "GCP_NETWORK_TIER", "PREMIUM")
+    monkeypatch.setattr(
+        gcp,
+        "get_instance_details",
+        lambda _name, _zone: {
+            "networkInterfaces": [{"accessConfigs": [{"networkTier": "PREMIUM"}]}]
+        },
+    )
 
-    with pytest.raises(RuntimeError, match="must be STANDARD"):
-        gcp.verify_standard_network_tier([])
+    assert gcp.verify_network_tier(
+        [("gcp-test-us-central1-a", "203.0.113.1", "us-central1-a")]
+    ) == {"gcp-test-us-central1-a": "PREMIUM"}
+
+
+def test_verify_network_tier_rejects_unknown_configuration(monkeypatch) -> None:
+    monkeypatch.setattr(gcp.settings, "GCP_NETWORK_TIER", "FIXED_STANDARD")
+
+    with pytest.raises(RuntimeError, match="STANDARD or PREMIUM"):
+        gcp.verify_network_tier([])
 
 
 def test_controller_ssh_cidr_is_restricted_to_one_ipv4_address(monkeypatch) -> None:
