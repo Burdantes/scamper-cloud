@@ -50,24 +50,76 @@ def premium_twin(standard: list[str], provider: str, cycle: str) -> list[str]:
     return set_arg(twin, "--routing-tier", "premium")
 
 
+def standard_args(
+    schedule: monthly.MonthlySchedule,
+    provider: monthly.ProviderSchedule,
+    cycle: str,
+    rates: dict[str, int | None],
+) -> list[str]:
+    args = monthly._submission_args(schedule, provider, cycle)
+    args.remove("--wait-for-completion")
+    for flag, value in rates.items():
+        if value is not None:
+            set_arg(args, flag, str(value))
+    if provider.provider in submit.ROUTING_TIER_ENV:
+        set_arg(args, "--routing-tier", "standard")
+    return args
+
+
 def submissions(
     schedule: monthly.MonthlySchedule,
     provider: monthly.ProviderSchedule,
     cycle: str,
     rates: dict[str, int | None],
-    premium: bool,
+    premium: monthly.ProviderSchedule | None,
 ) -> list[list[str]]:
-    standard = monthly._submission_args(schedule, provider, cycle)
-    standard.remove("--wait-for-completion")
-    for flag, value in rates.items():
-        if value is not None:
-            set_arg(standard, flag, str(value))
-    if provider.provider not in submit.ROUTING_TIER_ENV:
+    """The standard campaign and, when PREMIUM is given, its premium twin.
+
+    PREMIUM is normally PROVIDER itself. It may cover different regions: some
+    Azure regions reject Internet routing yet accept MicrosoftNetwork, so the
+    twin can measure from regions the standard run cannot.
+    """
+    standard = standard_args(schedule, provider, cycle, rates)
+    if premium is None or provider.provider not in submit.ROUTING_TIER_ENV:
         return [standard]
-    set_arg(standard, "--routing-tier", "standard")
-    if not premium:
-        return [standard]
-    return [standard, premium_twin(standard, provider.provider, cycle)]
+    twin = premium_twin(
+        standard_args(schedule, premium, cycle, rates), provider.provider, cycle
+    )
+    return [standard, twin]
+
+
+def resolve(
+    provider: monthly.ProviderSchedule,
+) -> tuple[monthly.ProviderSchedule | None, dict]:
+    """Launch-check PROVIDER and pin its images, or explain why not."""
+    launch = monthly._launch_readiness(provider)
+    errors, warnings = monthly._launch_failures_and_warnings(launch)
+    if errors:
+        return None, {"launch_errors": errors}
+    effective = monthly._eligible_provider(provider, launch)
+    # The region list is a completeness contract: refuse rather than quietly
+    # launch fewer regions than were asked for.
+    if effective.regions != provider.regions:
+        dropped = sorted(set(provider.regions) - set(effective.regions))
+        return None, {"ineligible_regions": dropped, "warnings": warnings}
+    if provider.provider == "gcp" and launch.get("worker_image"):
+        effective = replace(effective, worker_image=launch["worker_image"],
+                            worker_image_project=launch["worker_image_project"])
+    if provider.provider == "azure" and launch.get("image_versions"):
+        effective = replace(effective, worker_image_versions_by_region=launch["image_versions"])
+    return effective, {}
+
+
+def with_regions(
+    provider: monthly.ProviderSchedule, value: str | None
+) -> monthly.ProviderSchedule:
+    if not value:
+        return provider
+    requested = tuple(region.strip() for region in value.split(","))
+    unknown = sorted(set(requested) - set(provider.regions))
+    if unknown:
+        raise SystemExit(f"regions not in the {provider.provider} schedule: {unknown}")
+    return replace(provider, regions=requested, max_instances=len(requested))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -78,6 +130,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--regions",
         help="comma-separated subset of the configured regions for this launch",
+    )
+    parser.add_argument(
+        "--premium-regions",
+        help=(
+            "comma-separated regions for the premium twin only; defaults to the "
+            "standard run's regions"
+        ),
     )
     parser.add_argument("--trace-rate", type=submit.positive_int)
     parser.add_argument("--trace6-rate", type=submit.positive_int)
@@ -91,39 +150,32 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.premium_regions and args.no_premium:
+        build_parser().error("--premium-regions conflicts with --no-premium")
     schedule = monthly.load_schedule(args.config)
-    provider = next(p for p in schedule.providers if p.provider == args.provider)
+    configured = next(p for p in schedule.providers if p.provider == args.provider)
+    if args.premium_regions and args.provider not in submit.ROUTING_TIER_ENV:
+        build_parser().error(f"{args.provider} has no premium twin")
 
-    if args.regions:
-        requested = tuple(region.strip() for region in args.regions.split(","))
-        unknown = sorted(set(requested) - set(provider.regions))
-        if unknown:
-            raise SystemExit(f"regions not in the {args.provider} schedule: {unknown}")
-        provider = replace(provider, regions=requested, max_instances=len(requested))
-
-    launch = monthly._launch_readiness(provider)
-    errors, warnings = monthly._launch_failures_and_warnings(launch)
-    if errors:
-        print(json.dumps({"provider": args.provider, "launch_errors": errors}, indent=2))
+    standard, problem = resolve(with_regions(configured, args.regions))
+    if standard is None:
+        print(json.dumps({"provider": args.provider, **problem}, indent=2))
         return 1
-    effective = monthly._eligible_provider(provider, launch)
-    # The region list is a completeness contract: refuse rather than quietly
-    # launch fewer regions than were asked for.
-    if effective.regions != provider.regions:
-        dropped = sorted(set(provider.regions) - set(effective.regions))
-        print(json.dumps({"provider": args.provider, "ineligible_regions": dropped,
-                          "warnings": warnings}, indent=2))
-        return 1
-    if args.provider == "gcp" and launch.get("worker_image"):
-        effective = replace(effective, worker_image=launch["worker_image"],
-                            worker_image_project=launch["worker_image_project"])
-    if args.provider == "azure" and launch.get("image_versions"):
-        effective = replace(effective, worker_image_versions_by_region=launch["image_versions"])
+    premium = None
+    if not args.no_premium:
+        premium = standard
+        if args.premium_regions:
+            premium, problem = resolve(with_regions(configured, args.premium_regions))
+            if premium is None:
+                print(json.dumps({"provider": args.provider, "twin": "premium",
+                                  **problem}, indent=2))
+                return 1
 
     rates = {"--trace-rate": args.trace_rate, "--trace6-rate": args.trace6_rate,
              "--rr-rate": args.rr_rate}
-    print(f"{args.provider}: {len(effective.regions)} regions, cycle {args.cycle}")
-    for submission in submissions(schedule, effective, args.cycle, rates, not args.no_premium):
+    print(f"{args.provider}: cycle {args.cycle}, standard {len(standard.regions)} regions"
+          + (f", premium {len(premium.regions)} regions" if premium else ""))
+    for submission in submissions(schedule, standard, args.cycle, rates, premium):
         code = submit.main([*submission, "--dry-run"] if args.dry_run else submission)
         if code:
             return code

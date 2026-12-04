@@ -26,7 +26,7 @@ RATES = {"--trace-rate": 3000, "--trace6-rate": None, "--rr-rate": 2000}
 
 def test_gcp_gets_concurrent_standard_and_premium_twin(schedule) -> None:
     standard, premium = paired_launch.submissions(
-        schedule, provider(schedule, "gcp"), "20261205", RATES, premium=True
+        schedule, provider(schedule, "gcp"), "20261205", RATES, provider(schedule, "gcp")
     )
 
     # Concurrent: neither waits for the other to finish.
@@ -54,7 +54,7 @@ def test_gcp_gets_concurrent_standard_and_premium_twin(schedule) -> None:
 
 def test_aws_has_no_routing_tier_and_no_twin(schedule) -> None:
     (only,) = paired_launch.submissions(
-        schedule, provider(schedule, "aws"), "20261205", RATES, premium=True
+        schedule, provider(schedule, "aws"), "20261205", RATES, provider(schedule, "aws")
     )
     assert "--routing-tier" not in only
     assert value(only, "--run-id") == "monthly-aws-20261205"
@@ -62,7 +62,7 @@ def test_aws_has_no_routing_tier_and_no_twin(schedule) -> None:
 
 def test_no_premium_submits_standard_alone(schedule) -> None:
     (only,) = paired_launch.submissions(
-        schedule, provider(schedule, "azure"), "20261205", RATES, premium=False
+        schedule, provider(schedule, "azure"), "20261205", RATES, None
     )
     assert value(only, "--routing-tier") == "standard"
 
@@ -83,3 +83,38 @@ def test_refuses_when_launch_check_drops_a_region(tmp_path: Path, monkeypatch, c
 
     assert paired_launch.main(["gcp", "--cycle", "20261205", "--config", str(config)]) == 1
     assert "ineligible_regions" in capsys.readouterr().out
+
+
+def test_premium_twin_can_cover_more_regions(schedule) -> None:
+    """Azure regions that reject Internet routing still take MicrosoftNetwork."""
+    from dataclasses import replace
+
+    azure = provider(schedule, "azure")
+    wider = replace(azure, regions=("eastus", "austriaeast"), max_instances=2)
+
+    standard, premium = paired_launch.submissions(schedule, azure, "20261205", RATES, wider)
+
+    assert value(standard, "--regions") == "eastus"
+    assert value(standard, "--max-instances") == "1"
+    assert value(premium, "--regions") == "eastus,austriaeast"
+    assert value(premium, "--max-instances") == "2"
+    assert value(premium, "--routing-tier") == "premium"
+
+
+def test_premium_regions_get_their_own_launch_check(tmp_path: Path, monkeypatch, capsys) -> None:
+    config = write_config(tmp_path / "monthly.json")
+    checked = []
+
+    def readiness(candidate):
+        checked.append(candidate.regions)
+        if len(checked) == 1:
+            return {"ready": True, "errors": []}
+        return {"ready": False, "errors": ["eastus: unavailable"], "eligible_regions": ["westus"]}
+
+    monkeypatch.setattr(monthly, "_launch_readiness", readiness)
+    monkeypatch.setattr(paired_launch.submit, "main", lambda _a: pytest.fail("submitted"))
+
+    assert paired_launch.main(["azure", "--cycle", "20261205", "--config", str(config),
+                               "--premium-regions", "eastus"]) == 1
+    assert len(checked) == 2
+    assert '"twin": "premium"' in capsys.readouterr().out

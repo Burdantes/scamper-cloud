@@ -231,8 +231,18 @@ would drop a requested region:
 cd /opt/scamper-cloud/current && sudo scamper-controller-run \
   .venv/bin/python -m controller.paired_launch azure --cycle 20261205 \
   --trace-rate 3000 --trace6-rate 3000 --rr-rate 2000 \
-  --regions "$AZURE_REGIONS" --dry-run
+  --regions "$AZURE_REGIONS" --premium-regions "$AZURE_REGIONS,$INTERNET_REJECTING" \
+  --dry-run
 ```
+
+`--premium-regions` gives the twin its own region list, launch-checked
+separately. Eight newer Azure regions (`austriaeast, belgiumcentral,
+chilecentral, denmarkeast, indiasouthcentral, indonesiacentral, malaysiawest,
+newzealandnorth`) reject `Internet` routing with
+`RegionNotEnabledForRoutingPreferenceFeature` but should accept
+`MicrosoftNetwork`, so only the premium twin can measure from them. Compare
+tiers on the shared regions only. The monthly `check` does not test routing
+preference, so it lists those eight as launchable.
 
 The twin is `monthly-PROVIDER-CYCLE-premium`, writes to
 `runs/monthly/CYCLE-premium/PROVIDER`, and measures `trace,rr` only. Each run's
