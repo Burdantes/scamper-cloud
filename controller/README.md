@@ -212,6 +212,44 @@ VM:
   --trace6-targets /path/to/ipv6-all-route-selectable-prefixes.txt
 ```
 
+## Standard vs premium routing comparisons
+
+`submit.py --routing-tier standard|premium` sets one campaign's egress routing:
+GCP network tier (`STANDARD`/`PREMIUM`) or Azure routing preference
+(`Internet`/`MicrosoftNetwork`). It is refused for AWS, which has no
+equivalent. Omitting it keeps the controller default from
+`/etc/scamper-controller.env`. Only IPv4 differs: external IPv6 is always
+premium-routed on GCP and Azure.
+
+`controller.paired_launch` submits one provider's monthly campaign and a
+concurrent premium twin, so the tier is the only difference between them. It
+reuses the monthly schedule, launch check and argument builder, accepts
+per-launch rate and region overrides, and refuses to launch if the launch check
+would drop a requested region:
+
+```bash
+cd /opt/scamper-cloud/current && sudo scamper-controller-run \
+  .venv/bin/python -m controller.paired_launch azure --cycle 20261205 \
+  --trace-rate 3000 --trace6-rate 3000 --rr-rate 2000 \
+  --regions "$AZURE_REGIONS" --premium-regions "$AZURE_REGIONS,$INTERNET_REJECTING" \
+  --dry-run
+```
+
+`--premium-regions` gives the twin its own region list, launch-checked
+separately. Eight newer Azure regions (`austriaeast, belgiumcentral,
+chilecentral, denmarkeast, indiasouthcentral, indonesiacentral, malaysiawest,
+newzealandnorth`) reject `Internet` routing with
+`RegionNotEnabledForRoutingPreferenceFeature` but should accept
+`MicrosoftNetwork`, so only the premium twin can measure from them. Compare
+tiers on the shared regions only. The monthly `check` does not test routing
+preference, so it lists those eight as launchable.
+
+The twin is `monthly-PROVIDER-CYCLE-premium`, writes to
+`runs/monthly/CYCLE-premium/PROVIDER`, and measures `trace,rr` only. Each run's
+manifest records the tier it actually verified. The controller is an e2-small
+(2 GB); three concurrent campaigns are proven, five are not, so launch providers
+in waves.
+
 ## Launch validation and explicit worker selection
 
 Monthly GCP entries support `worker_image_project`, `worker_image_family`, and

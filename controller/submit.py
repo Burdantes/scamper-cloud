@@ -132,6 +132,18 @@ CAMPAIGN_TIMEOUT_ENV = {
     "azure": "SCAMPER_AZR_SCAMPER_TIMEOUT_SECONDS",
 }
 
+# One operator vocabulary over each provider's own egress-routing setting.
+# "standard" leaves the provider backbone near the worker (hot potato); "premium"
+# carries traffic on the provider backbone toward the destination (cold potato).
+# AWS has no equivalent, so it is absent and the flag is refused there.
+ROUTING_TIER_ENV = {
+    "gcp": ("GCP_NETWORK_TIER", {"standard": "STANDARD", "premium": "PREMIUM"}),
+    "azure": (
+        "AZR_ROUTING_PREFERENCE",
+        {"standard": "Internet", "premium": "MicrosoftNetwork"},
+    ),
+}
+
 DEFAULT_CAMPAIGN_TIMEOUT_SECONDS = {
     "gcp": 172800,
     "aws": 14400,
@@ -173,6 +185,10 @@ def systemd_command(args: argparse.Namespace, command: list[str]) -> list[str]:
         environment.append(
             f"--setenv={CAMPAIGN_TIMEOUT_ENV[provider]}={campaign_timeout_seconds}"
         )
+    routing_tier = getattr(args, "routing_tier", None)
+    if routing_tier is not None:
+        variable, values = ROUTING_TIER_ENV[provider]
+        environment.append(f"--setenv={variable}={values[routing_tier]}")
     if provider == "azure":
         from providers import settings
 
@@ -264,6 +280,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--worker-image")
     parser.add_argument("--worker-machine-types-json")
     parser.add_argument("--worker-image-versions-json")
+    parser.add_argument(
+        "--routing-tier",
+        choices=("standard", "premium"),
+        help=(
+            "egress routing for worker IPv4: GCP network tier or Azure routing "
+            "preference (see ROUTING_TIER_ENV). Omit to keep the controller "
+            "default. Not supported for AWS."
+        ),
+    )
     parser.add_argument("--measurements", default="trace,rr")
     parser.add_argument("--max-instances", type=positive_int)
     parser.add_argument("--max-targets", type=positive_int)
@@ -318,6 +343,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if "trace6" in measurements and args.trace6_targets is None:
         build_parser().error("--trace6-targets is required when trace6 is enabled")
+    if args.routing_tier is not None and args.provider not in ROUTING_TIER_ENV:
+        build_parser().error(f"--routing-tier is not supported for {args.provider}")
     origin = assert_controller_origin(args.allow_foreign_origin)
     if args.worker_machine_type is None:
         args.worker_machine_type = default_worker_machine_type(args.provider)
@@ -331,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
         "schema_version": 1,
         "run_id": args.run_id,
         "provider": args.provider,
+        "routing_tier": args.routing_tier,
         "origin": origin,
         "submitted_at": datetime.now(timezone.utc).isoformat(),
         "release_root": str(INSTALL_ROOT.resolve()),
