@@ -418,7 +418,10 @@ def test_a_chunked_run_asks_the_bucket_which_chunks_are_done(tmp_path: Path, mon
     def listing(uri):
         asked.append(uri)
         stem = f"runs/x/nodes/r/old/old.trace.plan-{plan['fingerprint']}.part-00002"
-        marker = {"return_code": 0, "plan_fingerprint": plan["fingerprint"], "chunk": 2}
+        marker = {"return_code": 0, "plan_fingerprint": plan["fingerprint"], "chunk": 2,
+                  "measurement": "trace", "target_count": 2,
+                  "parsed_summary": {"destination_count": 2,
+                                     "destination_address_families": {"ipv4": 2}}}
         return [_Blob(f"{stem}.warts", 5, ""), _Blob(f"{stem}.metadata.json", 9, json.dumps(marker))]
 
     monkeypatch.setattr(rc, "list_chunk_objects", listing)
@@ -450,7 +453,7 @@ def test_an_unreadable_bucket_means_measuring_everything(monkeypatch) -> None:
     def broken(prefix_uri: str):
         raise PermissionError("403")
     monkeypatch.setattr(rc, "list_chunk_objects", broken)
-    assert rc.bucket_completed_chunks("gs://b/p/", "aaaaaaaaaaaa") == set()
+    assert rc.bucket_completed_chunks("gs://b/p/", "aaaaaaaaaaaa", "trace") == set()
 
 
 def test_chunk_metadata_carries_the_worker_identity(tmp_path: Path, monkeypatch) -> None:
@@ -734,18 +737,32 @@ def _warts_name(index: int, node: str = "n1", plan: str = PLAN) -> str:
     return _marker_name(index, node, plan).removesuffix(".metadata.json") + ".warts"
 
 
+def _good(index: int, *, measurement: str = "trace", targets: int = 2, **overrides) -> dict:
+    """A marker exactly as a successful chunk writes it."""
+    family = f"ipv{rc.MEASUREMENT_FAMILIES[measurement]}"
+    marker = {
+        "measurement": measurement, "chunk": index, "plan_fingerprint": PLAN,
+        "return_code": 0, "target_count": targets,
+        "parsed_summary": {
+            "destination_count": targets,
+            "destination_address_families": {family: targets},
+            "record_route_requested_records": targets if measurement == "rr" else 0,
+        },
+    }
+    return {**marker, **overrides}
+
+
 def test_resume_ignores_markers_that_record_a_failure() -> None:
     """Markers published by the old final-upload bug carry the failing return code."""
     objects = {_marker_name(1): 10, _warts_name(1): 5, _marker_name(2): 10, _warts_name(2): 5}
-    markers = {_marker_name(1): {"return_code": 0, "plan_fingerprint": PLAN, "chunk": 1},
-               _marker_name(2): {"return_code": 7, "plan_fingerprint": PLAN, "chunk": 2}}
-    assert rc.validated_completed_chunks(objects, markers.__getitem__, PLAN) == {1}
+    markers = {_marker_name(1): _good(1), _marker_name(2): _good(2, return_code=7)}
+    assert rc.validated_completed_chunks(objects, markers.__getitem__, PLAN, "trace") == {1}
 
 
 def test_resume_ignores_markers_without_their_data() -> None:
     objects = {_marker_name(1): 10, _marker_name(2): 10, _warts_name(2): 0}
-    ok = {"return_code": 0, "plan_fingerprint": PLAN}
-    assert rc.validated_completed_chunks(objects, lambda name: {**ok, "chunk": 1}, PLAN) == set()
+    markers = {_marker_name(1): _good(1), _marker_name(2): _good(2)}
+    assert rc.validated_completed_chunks(objects, markers.__getitem__, PLAN, "trace") == set()
 
 
 def test_resume_ignores_unreadable_markers_and_other_plans() -> None:
@@ -755,15 +772,60 @@ def test_resume_ignores_unreadable_markers_and_other_plans() -> None:
     def read(name):
         raise ValueError("not JSON")
 
-    assert rc.validated_completed_chunks(objects, read, PLAN) == set()
+    assert rc.validated_completed_chunks(objects, read, PLAN, "trace") == set()
 
 
 def test_resume_accepts_one_good_marker_among_failed_attempts() -> None:
     objects = {_marker_name(1, "old"): 10, _warts_name(1, "old"): 5,
                _marker_name(1, "new"): 10, _warts_name(1, "new"): 5}
-    markers = {_marker_name(1, "old"): {"return_code": 7, "plan_fingerprint": PLAN, "chunk": 1},
-               _marker_name(1, "new"): {"return_code": 0, "plan_fingerprint": PLAN, "chunk": 1}}
-    assert rc.validated_completed_chunks(objects, markers.__getitem__, PLAN) == {1}
+    markers = {_marker_name(1, "old"): _good(1, return_code=7),
+               _marker_name(1, "new"): _good(1)}
+    assert rc.validated_completed_chunks(objects, markers.__getitem__, PLAN, "trace") == {1}
+
+
+def test_resume_rejects_a_legacy_marker_with_no_decoded_destinations() -> None:
+    """2026-10-12 Azure trace6: probes failed to bind, chunks committed empty with rc 0."""
+    objects = {_marker_name(1): 10, _warts_name(1): 5}
+    legacy = _good(1, measurement="trace6")
+    legacy["parsed_summary"] = {**legacy["parsed_summary"], "destination_count": 0,
+                                "destination_address_families": {}}
+    assert rc.validated_completed_chunks(objects, {_marker_name(1): legacy}.__getitem__,
+                                         PLAN, "trace6") == set()
+
+
+def test_resume_rejects_markers_without_validation_evidence() -> None:
+    objects = {_marker_name(1): 10, _warts_name(1): 5, _marker_name(2): 10, _warts_name(2): 5,
+               _marker_name(3): 10, _warts_name(3): 5}
+    no_summary = {k: v for k, v in _good(1).items() if k != "parsed_summary"}
+    no_count = {k: v for k, v in _good(2).items() if k != "target_count"}
+    other_measurement = _good(3, measurement="rr")
+    markers = {_marker_name(1): no_summary, _marker_name(2): no_count,
+               _marker_name(3): other_measurement}
+    assert rc.validated_completed_chunks(objects, markers.__getitem__, PLAN, "trace") == set()
+
+
+def test_a_legacy_empty_trace6_chunk_is_measured_again_on_resume(tmp_path: Path, monkeypatch) -> None:
+    stem = f"runs/x/azure/nodes/r/old/out.trace6.plan-{PLAN}.part-00001"
+    legacy = _good(1, measurement="trace6")
+    legacy["parsed_summary"]["destination_count"] = 0
+    bucket = {f"{stem}.warts": b"warts", f"{stem}.metadata.json": json.dumps(legacy).encode()}
+    measured: list[str] = []
+
+    def run(command, check=False, **kwargs):
+        if command and command[0] != "upload":
+            measured.append(Path(command[command.index("-f") + 1]).name)
+        return _ok_run(command)
+
+    monkeypatch.setattr(rc.subprocess, "run", run)
+    monkeypatch.setattr(rc, "convert_chunk_to_jsonl", _valid_convert)
+    completed = rc.validated_completed_chunks(
+        {name: len(data) for name, data in bucket.items()},
+        lambda name: json.loads(bucket[name]), PLAN, "trace6",
+    )
+    _run_chunks(tmp_path, measurement="trace6", count=2,
+                checkpoint=["upload", "{artifact}"], completed=completed)
+
+    assert measured == [f"out.trace6.plan-{PLAN}.part-00001.targets.txt"]
 
 
 def test_a_failed_chunk_is_measured_again_after_final_upload_and_resume(tmp_path: Path, monkeypatch) -> None:
@@ -794,7 +856,7 @@ def test_a_failed_chunk_is_measured_again_after_final_upload_and_resume(tmp_path
         monkeypatch.setattr(rc, "convert_chunk_to_jsonl", _valid_convert)
         completed = rc.validated_completed_chunks(
             {name: len(data) for name, data in bucket.items()},
-            lambda name: json.loads(bucket[name]), PLAN,
+            lambda name: json.loads(bucket[name]), PLAN, "trace",
         )
         _run_chunks(workdir, count=4, checkpoint=["upload", "{artifact}"], completed=completed)
         # The worker's final step: upload every <prefix>.* file still on disk.

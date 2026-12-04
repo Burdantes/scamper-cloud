@@ -421,13 +421,17 @@ def validated_completed_chunks(
     object_sizes: dict[str, int],
     read_marker: Callable[[str], dict[str, Any]],
     fingerprint: str,
+    measurement: str,
 ) -> set[int]:
     """Chunks of this plan with a commit marker that checks out.
 
     A marker's name is not proof. Before 2026-12 a failed chunk's metadata could
-    reach the bucket under the marker name through the worker's final upload, so
-    a marker counts only if it records success for this plan and chunk and its
-    raw warts sits beside it, non-empty. Anything else is measured again.
+    reach the bucket under the marker name through the worker's final upload,
+    and a chunk could commit with rc 0 and unusable output (2026-10-12 Azure
+    trace6 committed empty chunks). So a marker counts only if it records
+    success for this measurement, plan and chunk, its stored decoded summary
+    passes the same checks a new chunk must pass, and its raw warts sits beside
+    it, non-empty. Missing evidence means the chunk is measured again.
     """
     done: set[int] = set()
     for name in sorted(object_sizes):
@@ -443,22 +447,33 @@ def validated_completed_chunks(
             continue
         try:
             marker = read_marker(name)
-            accepted = (
+            identity_ok = (
                 marker.get("return_code") == 0
+                and marker.get("measurement") == measurement
                 and marker.get("plan_fingerprint") == fingerprint
                 and marker.get("chunk") == index
             )
-        except Exception as error:  # unreadable or not JSON
+            target_count = marker.get("target_count")
+            _code, problems = decoded_result_problems(
+                measurement, marker.get("parsed_summary"), target_count
+            )
+            if not isinstance(target_count, int) or target_count <= 0:
+                problems.append(f"no positive target_count: {target_count!r}")
+        except Exception as error:  # unreadable, not JSON, or malformed fields
             print(f"CHUNK_MARKER_REJECTED {name}: {type(error).__name__}: {error}", flush=True)
             continue
-        if not accepted:
-            print(f"CHUNK_MARKER_REJECTED {name}: return_code={marker.get('return_code')}", flush=True)
+        if not identity_ok or problems:
+            print(
+                f"CHUNK_MARKER_REJECTED {name}: return_code={marker.get('return_code')} "
+                f"measurement={marker.get('measurement')} problems={problems}",
+                flush=True,
+            )
             continue
         done.add(index)
     return done
 
 
-def bucket_completed_chunks(prefix_uri: str, fingerprint: str) -> set[int]:
+def bucket_completed_chunks(prefix_uri: str, fingerprint: str, measurement: str) -> set[int]:
     """Chunks of this plan already committed under prefix_uri; empty if unreadable.
 
     A listing failure must cost time, never data: measuring everything again is
@@ -473,6 +488,7 @@ def bucket_completed_chunks(prefix_uri: str, fingerprint: str) -> set[int]:
         {name: blob.size or 0 for name, blob in blobs.items()},
         lambda name: json.loads(blobs[name].download_as_text()),
         fingerprint,
+        measurement,
     )
     print(f"CHUNK_RESUME {prefix_uri} plan={fingerprint} committed={sorted(done)}", flush=True)
     return done
@@ -1081,7 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
                 payload_text=args.probe_payload,
                 chunk_size=args.chunk_targets,
                 completed=completed_chunk_indices(args.completed_chunks_file, fingerprint) | (
-                    bucket_completed_chunks(args.completed_chunks_prefix, fingerprint)
+                    bucket_completed_chunks(args.completed_chunks_prefix, fingerprint, measurement)
                     if args.completed_chunks_prefix else set()
                 ),
                 checkpoint_command=args.checkpoint_command,
