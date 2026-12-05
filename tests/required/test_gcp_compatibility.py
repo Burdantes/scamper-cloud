@@ -684,3 +684,39 @@ def test_discard_reports_when_it_cannot_tell(monkeypatch, caplog) -> None:
     assert gcp.discard_failed_worker("p", "z", "n") is None
     assert calls == ["get", "get", "get"]
     assert "leaked" in caplog.text
+
+
+def test_find_ips_ignores_another_run_whose_name_contains_this_prefix(monkeypatch) -> None:
+    """2026-12-05: monthly-gcp-20261205 matched its own premium twin's workers.
+
+    find_ips used a substring test, so the standard run counted 86 workers
+    instead of 43, timed out, and tore itself down. A run owns exactly the
+    instances it named {prefix}-{zone}.
+    """
+    def instance(name: str, ip: str) -> dict:
+        return {"name": name, "status": "RUNNING",
+                "networkInterfaces": [{"accessConfigs": [{"natIP": ip}]}]}
+
+    items = [
+        instance("monthly-gcp-20261205-us-central1-a", "192.0.2.1"),
+        instance("monthly-gcp-20261205-premium-us-central1-a", "192.0.2.2"),
+        instance("old-monthly-gcp-20261205-us-central1-a", "192.0.2.3"),
+    ]
+
+    class Request:
+        def execute(self):
+            return {"items": items}
+
+    class Instances:
+        def list(self, project, zone):
+            return Request()
+
+    class Compute:
+        def instances(self):
+            return Instances()
+
+    monkeypatch.setattr(gcp, "get_compute", lambda: Compute())
+
+    assert gcp.find_ips("monthly-gcp-20261205", "us-central1-a") == [
+        ("monthly-gcp-20261205-us-central1-a", "192.0.2.1", "us-central1-a")
+    ]

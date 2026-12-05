@@ -735,8 +735,12 @@ def find_ips(prefix, zone):
     if "items" not in result:
         return instances
 
+    # Exactly the name create_instance_zones gave this run's worker. A substring
+    # test matched other runs too: on 2026-12-05 monthly-gcp-20261205 counted
+    # its premium twin's workers (monthly-gcp-20261205-premium-*) and aborted.
+    expected_name = f"{prefix}-{zone}"
     for instance in result["items"]:
-        if prefix in instance["name"] and instance["status"] == "RUNNING":
+        if instance["name"] == expected_name and instance["status"] == "RUNNING":
             instances.append(
                 (
                     instance["name"],
