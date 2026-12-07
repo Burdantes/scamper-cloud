@@ -191,14 +191,19 @@ def summarize_json_lines(lines: Iterable[str], measurement: str) -> dict[str, An
     destination_families: Counter[str] = Counter()
     first_record: dict[str, Any] | None = None
     sample: dict[str, Any] | None = None
+    invalid_lines = 0
 
     for line_number, raw_line in enumerate(lines, start=1):
         if not raw_line.strip():
             continue
         try:
             record = json.loads(raw_line)
-        except json.JSONDecodeError as error:
-            raise ValueError(f"invalid JSON on decoded line {line_number}") from error
+        except json.JSONDecodeError:
+            # sc_warts2json writes invalid JSON for some rare replies (an RR
+            # ping answered by ICMP parameter-problem quoting a garbled RR
+            # option). The raw warts is intact; count the line and go on.
+            invalid_lines += 1
+            continue
         if first_record is None:
             first_record = record
         if sample is None and record.get("dst"):
@@ -226,6 +231,7 @@ def summarize_json_lines(lines: Iterable[str], measurement: str) -> dict[str, An
         "destination_address_families": dict(sorted(destination_families.items())),
         "record_route_requested_records": rr_requested_records,
         "record_route_responses_with_data": rr_responses_with_data,
+        "invalid_json_lines": invalid_lines,
         "sample": sample or first_record,
     }
 
@@ -237,6 +243,10 @@ UNPARSEABLE_OUTPUT = 64
 MISSING_RR_FLAG = 65
 DESTINATION_COUNT_MISMATCH = 66
 UNEXPECTED_ADDRESS_FAMILY = 67
+TOO_MANY_UNDECODABLE_LINES = 68
+# Largest share of a result's records that may fail to decode. One line in
+# 184,885 was seen on 2026-12-06; anything near this bound is a different fault.
+MAX_UNDECODABLE_FRACTION = 0.001
 
 
 def decoded_result_problems(
@@ -248,11 +258,18 @@ def decoded_result_problems(
     problems: list[tuple[int, str]] = []
     if measurement == "rr" and not summary.get("record_route_requested_records"):
         problems.append((MISSING_RR_FLAG, "decoded RR results do not contain the v4rr flag"))
+    # An undecodable line is presumed to be one target's record, so decoded
+    # plus undecodable must still account for every target exactly.
+    invalid = summary.get("invalid_json_lines") or 0
     decoded_destinations = summary.get("destination_count")
-    if decoded_destinations != target_count:
+    if not isinstance(decoded_destinations, int) or decoded_destinations + invalid != target_count:
         problems.append((DESTINATION_COUNT_MISMATCH,
                          "decoded destination count does not match target count: "
-                         f"{decoded_destinations} != {target_count}"))
+                         f"{decoded_destinations} + {invalid} undecodable != {target_count}"))
+    if invalid and isinstance(target_count, int) and invalid > target_count * MAX_UNDECODABLE_FRACTION:
+        problems.append((TOO_MANY_UNDECODABLE_LINES,
+                         f"{invalid} undecodable lines exceed {MAX_UNDECODABLE_FRACTION:.1%} "
+                         f"of {target_count} targets"))
     expected_family = f"ipv{MEASUREMENT_FAMILIES[measurement]}"
     unexpected = set(summary.get("destination_address_families", {})) - {expected_family}
     if unexpected:
@@ -262,6 +279,41 @@ def decoded_result_problems(
     if not problems:
         return 0, []
     return problems[0][0], [message for _code, message in problems]
+
+
+def repaired_marker(
+    record: dict[str, Any], summary: dict[str, Any] | None, repaired_at: str
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """A commit marker for a chunk rejected only because its output did not parse.
+
+    Before undecodable lines were tolerated, one bad sc_warts2json line made a
+    chunk fail with UNPARSEABLE_OUTPUT although scamper and the converter both
+    succeeded and the raw warts was uploaded. Given the summary of that warts
+    decoded again, return the marker the chunk should have had, or None and the
+    reasons it still does not qualify. Only that one kind of rejection is
+    repairable; a chunk that failed for any other reason stays failed.
+    """
+    reasons = []
+    if record.get("scamper_return_code") != 0:
+        reasons.append(f"scamper_return_code={record.get('scamper_return_code')}")
+    if record.get("converter_return_code") != 0:
+        reasons.append(f"converter_return_code={record.get('converter_return_code')}")
+    if record.get("return_code") != UNPARSEABLE_OUTPUT:
+        reasons.append(f"rejected for return_code={record.get('return_code')}, not unparseable output")
+    target_count = record.get("target_count")
+    _code, problems = decoded_result_problems(record.get("measurement", ""), summary, target_count)
+    reasons.extend(problems)
+    if reasons:
+        return None, reasons
+    marker = {
+        **record,
+        "parsed_summary": summary,
+        "return_code": 0,
+        "validation_problems": [],
+        "repaired_at": repaired_at,
+        "repair_reason": "rejected for unparseable output; re-decoded under the undecodable-line rule",
+    }
+    return marker, []
 
 
 def convert_and_summarize(
@@ -278,12 +330,7 @@ def convert_and_summarize(
             )
             if process.stdout is None:
                 raise RuntimeError("converter stdout pipe was not created")
-            parse_error: ValueError | None = None
-            try:
-                summary = summarize_json_lines(process.stdout, measurement)
-            except ValueError as error:
-                parse_error = error
-                summary = None
+            summary = summarize_json_lines(process.stdout, measurement)
             process.stdout.close()
             return_code = process.wait()
             converter_stderr.seek(0)
@@ -292,8 +339,6 @@ def convert_and_summarize(
         return 127, "sc_warts2json was not found", None
     finally:
         stderr_path.unlink(missing_ok=True)
-    if return_code == 0 and parse_error is not None:
-        raise parse_error
     return return_code, stderr, summary if return_code == 0 else None
 
 
@@ -375,13 +420,9 @@ def convert_chunk_to_jsonl(
                         jsonl.write(line)
                         yield line
 
-                lines = written_lines()
-                try:
-                    summary = summarize_json_lines(lines, measurement)
-                except ValueError:
-                    summary = None
-                for _rest in lines:  # an unparseable line drops the summary, never the data
-                    pass
+                # Undecodable lines are counted in the summary, never dropped
+                # from the JSONL; the raw warts stays the source of truth.
+                summary = summarize_json_lines(written_lines(), measurement)
             process.stdout.close()
             return_code = process.wait()
             converter_stderr.seek(0)

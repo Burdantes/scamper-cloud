@@ -567,11 +567,12 @@ def test_chunk_conversion_streams_instead_of_holding_every_line(tmp_path: Path, 
         assert sum(1 for _ in handle) == 60000
 
 
-def test_a_bad_line_still_writes_the_whole_jsonl_and_drops_only_the_summary(tmp_path: Path, monkeypatch) -> None:
+def test_a_bad_line_still_writes_the_whole_jsonl_and_is_counted_not_fatal(tmp_path: Path, monkeypatch) -> None:
     warts = _fake_converter(tmp_path, monkeypatch, lines=100, bad_line_at=50)
     code, _stderr, summary = rc.convert_chunk_to_jsonl(
         warts, tmp_path / "c.jsonl.gz", "trace", tmp_path / "c.err")
-    assert code == 0 and summary is None
+    assert code == 0
+    assert summary is not None and summary["invalid_json_lines"] == 1
     with gzip.open(tmp_path / "c.jsonl.gz", "rt", encoding="utf-8") as handle:
         assert sum(1 for _ in handle) == 101
 
@@ -871,3 +872,118 @@ def test_a_failed_chunk_is_measured_again_after_final_upload_and_resume(tmp_path
         "first:out.trace.plan-aaaaaaaaaaaa.part-00002.targets.txt",
         "second:out.trace.plan-aaaaaaaaaaaa.part-00002.targets.txt",
     ]
+
+
+
+# --- Undecodable lines --------------------------------------------------------
+# sc_warts2json (Debian 20211212 and 20260105 alike) writes invalid JSON for an
+# RR ping whose reply is ICMP parameter-problem quoting a garbled RR option. On
+# 2026-12-06 one such line in 184,885 rejected whole GCP RR chunks although the
+# raw warts was complete.
+
+
+def _rr_summary(targets: int, invalid: int = 0, decoded: int | None = None) -> dict:
+    decoded = targets - invalid if decoded is None else decoded
+    return {"destination_count": decoded, "destination_address_families": {"ipv4": decoded},
+            "record_route_requested_records": decoded, "invalid_json_lines": invalid}
+
+
+def test_summary_counts_invalid_lines_instead_of_giving_up() -> None:
+    lines = ['{"type":"ping","dst":"192.0.2.1","flags":["v4rr"]}\n',
+             '{"type":"ping","dst":"192.0.2.2","RR":["115.51.55]}\n',
+             '{"type":"ping","dst":"192.0.2.3","flags":["v4rr"]}\n']
+    summary = rc.summarize_json_lines(lines, "rr")
+    assert summary["invalid_json_lines"] == 1
+    assert summary["destination_count"] == 2
+
+
+def test_one_undecodable_line_among_many_is_accepted() -> None:
+    assert rc.decoded_result_problems("rr", _rr_summary(184885, invalid=1), 184885) == (0, [])
+
+
+def test_undecodable_lines_must_account_for_the_missing_destinations() -> None:
+    code, problems = rc.decoded_result_problems("rr", _rr_summary(1000, invalid=1, decoded=990), 1000)
+    assert code == rc.DESTINATION_COUNT_MISMATCH
+    assert problems
+
+
+def test_too_many_undecodable_lines_still_fail() -> None:
+    code, problems = rc.decoded_result_problems("rr", _rr_summary(1000, invalid=5), 1000)
+    assert code == rc.TOO_MANY_UNDECODABLE_LINES
+    assert any("undecodable" in p for p in problems)
+
+
+def test_a_chunk_with_one_undecodable_line_commits_and_records_it(tmp_path: Path, monkeypatch) -> None:
+    uploads: list[str] = []
+
+    def run(command, check=False, **kwargs):
+        if command and command[0] == "upload":
+            uploads.append(Path(command[1]).name)
+        return _ok_run(command)
+
+    def convert(w, j, m, s):
+        gzip.open(j, "wt").close()
+        n = sum(1 for _ in Path(str(w).removesuffix(".warts") + ".targets.txt").open())
+        return 0, "", _rr_summary(n, invalid=1)
+
+    monkeypatch.setattr(rc, "MAX_UNDECODABLE_FRACTION", 0.5)  # 1 line in a 2-target test chunk
+    monkeypatch.setattr(rc.subprocess, "run", run)
+    monkeypatch.setattr(rc, "convert_chunk_to_jsonl", convert)
+    result = _run_chunks(tmp_path, measurement="rr", count=2, checkpoint=["upload", "{artifact}"])
+
+    assert result["committed"] == 1
+    assert uploads[-1].endswith(".metadata.json")
+    assert result["chunks"][0]["parsed_summary"]["invalid_json_lines"] == 1
+
+
+def test_single_shot_conversion_counts_a_bad_line_instead_of_raising(tmp_path: Path, monkeypatch) -> None:
+    class FakeProcess:
+        def __init__(self) -> None:
+            import io
+            self.stdout = io.StringIO('{"type":"ping","dst":"192.0.2.1","flags":["v4rr"]}\n{"bad":\n')
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(rc.subprocess, "Popen", lambda *a, **k: FakeProcess())
+    code, _stderr, summary = rc.convert_and_summarize(tmp_path / "r.warts", "rr", tmp_path / "e")
+    assert code == 0 and summary["invalid_json_lines"] == 1
+
+
+# --- Repairing chunks rejected under the old rule -----------------------------
+
+
+def _rejected(targets: int = 184885, **overrides) -> dict:
+    record = {
+        "measurement": "rr", "chunk": 7, "plan_fingerprint": PLAN, "targets": targets,
+        "target_count": targets, "scamper_return_code": 0, "converter_return_code": 0,
+        "return_code": rc.UNPARSEABLE_OUTPUT, "parsed_summary": None,
+        "validation_problems": ["decoded output could not be parsed"],
+    }
+    return {**record, **overrides}
+
+
+def test_a_chunk_rejected_only_for_one_bad_line_is_repaired() -> None:
+    marker, reasons = rc.repaired_marker(_rejected(), _rr_summary(184885, invalid=1), "2026-12-08T00:00:00+00:00")
+    assert reasons == []
+    assert marker["return_code"] == 0 and marker["validation_problems"] == []
+    assert marker["parsed_summary"]["invalid_json_lines"] == 1
+    assert marker["repaired_at"] == "2026-12-08T00:00:00+00:00"
+    # The repaired marker must pass the same check a resuming worker applies.
+    objects = {_marker_name(7): 10, _warts_name(7): 5}
+    assert rc.validated_completed_chunks(
+        objects, {_marker_name(7): marker}.__getitem__, PLAN, "rr") == {7}
+
+
+def test_repair_refuses_chunks_that_really_failed() -> None:
+    summary = _rr_summary(184885, invalid=1)
+    for bad in (_rejected(scamper_return_code=1), _rejected(converter_return_code=2),
+                _rejected(return_code=rc.DESTINATION_COUNT_MISMATCH,
+                          validation_problems=["decoded destination count does not match"])):
+        marker, reasons = rc.repaired_marker(bad, summary, "t")
+        assert marker is None and reasons
+
+
+def test_repair_refuses_when_the_redecoded_output_still_fails() -> None:
+    marker, reasons = rc.repaired_marker(_rejected(), _rr_summary(184885, invalid=500), "t")
+    assert marker is None and reasons
