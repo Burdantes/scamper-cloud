@@ -183,6 +183,49 @@ def flags_for(record: dict[str, Any]) -> set[str]:
     return set()
 
 
+# The sc_warts2json record type each measurement produces.
+MEASUREMENT_RECORD_TYPES = {"trace": "trace", "trace6": "trace", "rr": "ping"}
+_RECORD_TYPE = re.compile(r'^\s*\{"type":"([a-z0-9-]+)"')
+_RECORD_DST = re.compile(r'"dst":"([0-9A-Fa-f:.]+)"')
+_RECORD_FLAGS = re.compile(r'"flags":\[([^\]]*)\]')
+
+
+def recover_malformed_record(raw_line: str, measurement: str) -> dict[str, Any] | None:
+    """Type, destination and flags of a malformed line, if it is this measurement's record.
+
+    sc_warts2json writes invalid JSON for some rare replies (an RR ping answered
+    by ICMP parameter-problem quoting a garbled RR option), but the record's
+    leading fields are still intact. A malformed line counts toward the targets
+    only when it is recognisably the expected record type with a destination of
+    the expected address family; anything else is unaccounted for.
+    """
+    type_match = _RECORD_TYPE.match(raw_line)
+    dst_match = _RECORD_DST.search(raw_line)
+    if not type_match or not dst_match:
+        return None
+    if type_match.group(1) != MEASUREMENT_RECORD_TYPES.get(measurement):
+        return None
+    try:
+        version = ipaddress.ip_address(dst_match.group(1)).version
+    except ValueError:
+        return None
+    if version != MEASUREMENT_FAMILIES.get(measurement):
+        return None
+    flags_match = _RECORD_FLAGS.search(raw_line)
+    flags = re.findall(r'"([^"]+)"', flags_match.group(1)) if flags_match else []
+    return {"type": type_match.group(1), "dst": dst_match.group(1), "flags": flags}
+
+
+def record_destination(raw_line: str, measurement: str) -> str | None:
+    """The destination of one decoded line, recovering it from a malformed record."""
+    try:
+        record = json.loads(raw_line)
+    except json.JSONDecodeError:
+        recovered = recover_malformed_record(raw_line, measurement)
+        return recovered["dst"] if recovered else None
+    return record.get("dst") if isinstance(record, dict) else None
+
+
 def summarize_json_lines(lines: Iterable[str], measurement: str) -> dict[str, Any]:
     record_types: Counter[str] = Counter()
     destination_count = 0
@@ -192,6 +235,7 @@ def summarize_json_lines(lines: Iterable[str], measurement: str) -> dict[str, An
     first_record: dict[str, Any] | None = None
     sample: dict[str, Any] | None = None
     invalid_lines = 0
+    recovered_records = 0
 
     for line_number, raw_line in enumerate(lines, start=1):
         if not raw_line.strip():
@@ -199,11 +243,13 @@ def summarize_json_lines(lines: Iterable[str], measurement: str) -> dict[str, An
         try:
             record = json.loads(raw_line)
         except json.JSONDecodeError:
-            # sc_warts2json writes invalid JSON for some rare replies (an RR
-            # ping answered by ICMP parameter-problem quoting a garbled RR
-            # option). The raw warts is intact; count the line and go on.
-            invalid_lines += 1
-            continue
+            recovered = recover_malformed_record(raw_line, measurement)
+            if recovered is None:
+                invalid_lines += 1
+                continue
+            # Counted like a decoded record; the raw warts is intact.
+            recovered_records += 1
+            record = recovered
         if first_record is None:
             first_record = record
         if sample is None and record.get("dst"):
@@ -232,6 +278,7 @@ def summarize_json_lines(lines: Iterable[str], measurement: str) -> dict[str, An
         "record_route_requested_records": rr_requested_records,
         "record_route_responses_with_data": rr_responses_with_data,
         "invalid_json_lines": invalid_lines,
+        "recovered_records": recovered_records,
         "sample": sample or first_record,
     }
 
@@ -258,24 +305,37 @@ def decoded_result_problems(
     problems: list[tuple[int, str]] = []
     if measurement == "rr" and not summary.get("record_route_requested_records"):
         problems.append((MISSING_RR_FLAG, "decoded RR results do not contain the v4rr flag"))
-    # An undecodable line is presumed to be one target's record, so decoded
-    # plus undecodable must still account for every target exactly.
-    invalid = summary.get("invalid_json_lines") or 0
+    # Counters persisted in older or hand-edited metadata are not trusted:
+    # anything but a non-negative int is grounds to measure again.
+    counters = {key: summary.get(key, 0) for key in ("invalid_json_lines", "recovered_records")}
+    for key, value in counters.items():
+        if type(value) is not int or value < 0:
+            problems.append((UNPARSEABLE_OUTPUT, f"{key} is not a non-negative integer: {value!r}"))
+    if type(target_count) is not int or target_count <= 0:
+        problems.append((DESTINATION_COUNT_MISMATCH, f"target count is not a positive integer: {target_count!r}"))
+    if problems:
+        return problems[0][0], [message for _code, message in problems]
+    invalid, recovered = counters["invalid_json_lines"], counters["recovered_records"]
+    if invalid:
+        problems.append((UNPARSEABLE_OUTPUT,
+                         f"{invalid} malformed lines are not recognisable "
+                         f"{MEASUREMENT_RECORD_TYPES.get(measurement)} records"))
+    # Recovered records are already included in destination_count.
     decoded_destinations = summary.get("destination_count")
-    if not isinstance(decoded_destinations, int) or decoded_destinations + invalid != target_count:
+    if decoded_destinations != target_count:
         problems.append((DESTINATION_COUNT_MISMATCH,
                          "decoded destination count does not match target count: "
-                         f"{decoded_destinations} + {invalid} undecodable != {target_count}"))
-    if invalid and isinstance(target_count, int) and invalid > target_count * MAX_UNDECODABLE_FRACTION:
-        problems.append((TOO_MANY_UNDECODABLE_LINES,
-                         f"{invalid} undecodable lines exceed {MAX_UNDECODABLE_FRACTION:.1%} "
-                         f"of {target_count} targets"))
+                         f"{decoded_destinations} != {target_count}"))
     expected_family = f"ipv{MEASUREMENT_FAMILIES[measurement]}"
     unexpected = set(summary.get("destination_address_families", {})) - {expected_family}
     if unexpected:
         problems.append((UNEXPECTED_ADDRESS_FAMILY,
                          "decoded destinations contain unexpected address families: "
                          + ", ".join(sorted(unexpected))))
+    if recovered > target_count * MAX_UNDECODABLE_FRACTION:
+        problems.append((TOO_MANY_UNDECODABLE_LINES,
+                         f"{recovered} undecodable records exceed {MAX_UNDECODABLE_FRACTION:.1%} "
+                         f"of {target_count} targets"))
     if not problems:
         return 0, []
     return problems[0][0], [message for _code, message in problems]

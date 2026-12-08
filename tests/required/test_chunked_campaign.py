@@ -879,41 +879,81 @@ def test_a_failed_chunk_is_measured_again_after_final_upload_and_resume(tmp_path
 # sc_warts2json (Debian 20211212 and 20260105 alike) writes invalid JSON for an
 # RR ping whose reply is ICMP parameter-problem quoting a garbled RR option. On
 # 2026-12-06 one such line in 184,885 rejected whole GCP RR chunks although the
-# raw warts was complete.
+# raw warts was complete. The record's leading fields survive, so it can be
+# recovered; a malformed line that is not recognisably a measurement record
+# must never stand in for a missing target.
+
+BROKEN_RR = ('{"type":"ping","version":"0.4","method":"icmp-echo","src":"10.160.0.18",'
+             '"dst":"117.139.1.2","flags":["v4rr","payload"],"responses":[{"icmp_type":12,'
+             '"RR":["107.162.208.0","115.51.55]}],"statistics":{"replies":0}}\n')
 
 
-def _rr_summary(targets: int, invalid: int = 0, decoded: int | None = None) -> dict:
-    decoded = targets - invalid if decoded is None else decoded
+def _rr_summary(targets: int, recovered: int = 0, invalid: int = 0, decoded: int | None = None) -> dict:
+    decoded = targets if decoded is None else decoded
     return {"destination_count": decoded, "destination_address_families": {"ipv4": decoded},
-            "record_route_requested_records": decoded, "invalid_json_lines": invalid}
+            "record_route_requested_records": decoded, "recovered_records": recovered,
+            "invalid_json_lines": invalid}
 
 
-def test_summary_counts_invalid_lines_instead_of_giving_up() -> None:
-    lines = ['{"type":"ping","dst":"192.0.2.1","flags":["v4rr"]}\n',
-             '{"type":"ping","dst":"192.0.2.2","RR":["115.51.55]}\n',
-             '{"type":"ping","dst":"192.0.2.3","flags":["v4rr"]}\n']
+def test_a_broken_rr_record_is_recovered_with_its_destination_and_flag() -> None:
+    lines = ['{"type":"ping","dst":"192.0.2.1","flags":["v4rr"]}\n', BROKEN_RR]
     summary = rc.summarize_json_lines(lines, "rr")
-    assert summary["invalid_json_lines"] == 1
+    assert summary["recovered_records"] == 1 and summary["invalid_json_lines"] == 0
     assert summary["destination_count"] == 2
+    assert summary["record_route_requested_records"] == 2
 
 
-def test_one_undecodable_line_among_many_is_accepted() -> None:
-    assert rc.decoded_result_problems("rr", _rr_summary(184885, invalid=1), 184885) == (0, [])
+def test_a_malformed_line_of_another_type_is_not_recovered() -> None:
+    """Codex P18-1: a broken cycle-stop must not cover for a missing ping."""
+    lines = ['{"type":"ping","dst":"192.0.2.1","flags":["v4rr"]}\n', '{"type":"cycle-stop","stop":\n']
+    summary = rc.summarize_json_lines(lines, "rr")
+    assert summary["recovered_records"] == 0 and summary["invalid_json_lines"] == 1
+    code, _problems = rc.decoded_result_problems("rr", summary, 2)
+    assert code != 0
 
 
-def test_undecodable_lines_must_account_for_the_missing_destinations() -> None:
-    code, problems = rc.decoded_result_problems("rr", _rr_summary(1000, invalid=1, decoded=990), 1000)
+def test_a_malformed_record_of_the_wrong_family_or_type_is_not_recovered() -> None:
+    assert rc.recover_malformed_record(BROKEN_RR, "trace") is None  # ping, not trace
+    v6 = BROKEN_RR.replace('"dst":"117.139.1.2"', '"dst":"2001:db8::1"')
+    assert rc.recover_malformed_record(v6, "rr") is None
+
+
+def test_one_recovered_record_among_many_is_accepted() -> None:
+    assert rc.decoded_result_problems("rr", _rr_summary(184885, recovered=1), 184885) == (0, [])
+
+
+def test_any_unrecognisable_malformed_line_fails() -> None:
+    for summary in (_rr_summary(1000, invalid=1, decoded=999), _rr_summary(1000, invalid=1)):
+        code, problems = rc.decoded_result_problems("rr", summary, 1000)
+        assert code == rc.UNPARSEABLE_OUTPUT and problems
+
+
+def test_recovered_records_must_still_cover_every_target() -> None:
+    code, _problems = rc.decoded_result_problems("rr", _rr_summary(1000, recovered=1, decoded=999), 1000)
     assert code == rc.DESTINATION_COUNT_MISMATCH
-    assert problems
 
 
-def test_too_many_undecodable_lines_still_fail() -> None:
-    code, problems = rc.decoded_result_problems("rr", _rr_summary(1000, invalid=5), 1000)
+def test_too_many_recovered_records_still_fail() -> None:
+    code, problems = rc.decoded_result_problems("rr", _rr_summary(1000, recovered=5), 1000)
     assert code == rc.TOO_MANY_UNDECODABLE_LINES
     assert any("undecodable" in p for p in problems)
 
 
-def test_a_chunk_with_one_undecodable_line_commits_and_records_it(tmp_path: Path, monkeypatch) -> None:
+def test_persisted_counters_must_be_non_negative_integers() -> None:
+    """Codex P18-4: a negative counter must not cancel an overcount."""
+    for bad in ({"invalid_json_lines": -1}, {"recovered_records": True}, {"recovered_records": 1.0}):
+        summary = {**_rr_summary(1000, decoded=1001), **bad}
+        code, _problems = rc.decoded_result_problems("rr", summary, 1000)
+        assert code != 0
+    assert rc.decoded_result_problems("rr", _rr_summary(1000), True)[0] != 0
+
+
+def test_a_legacy_summary_without_the_new_counters_still_validates() -> None:
+    legacy = {k: v for k, v in _rr_summary(1000).items() if k not in ("recovered_records", "invalid_json_lines")}
+    assert rc.decoded_result_problems("rr", legacy, 1000) == (0, [])
+
+
+def test_a_chunk_with_one_recovered_record_commits_and_records_it(tmp_path: Path, monkeypatch) -> None:
     uploads: list[str] = []
 
     def run(command, check=False, **kwargs):
@@ -924,16 +964,16 @@ def test_a_chunk_with_one_undecodable_line_commits_and_records_it(tmp_path: Path
     def convert(w, j, m, s):
         gzip.open(j, "wt").close()
         n = sum(1 for _ in Path(str(w).removesuffix(".warts") + ".targets.txt").open())
-        return 0, "", _rr_summary(n, invalid=1)
+        return 0, "", _rr_summary(n, recovered=1)
 
-    monkeypatch.setattr(rc, "MAX_UNDECODABLE_FRACTION", 0.5)  # 1 line in a 2-target test chunk
+    monkeypatch.setattr(rc, "MAX_UNDECODABLE_FRACTION", 0.5)  # 1 record in a 2-target test chunk
     monkeypatch.setattr(rc.subprocess, "run", run)
     monkeypatch.setattr(rc, "convert_chunk_to_jsonl", convert)
     result = _run_chunks(tmp_path, measurement="rr", count=2, checkpoint=["upload", "{artifact}"])
 
     assert result["committed"] == 1
     assert uploads[-1].endswith(".metadata.json")
-    assert result["chunks"][0]["parsed_summary"]["invalid_json_lines"] == 1
+    assert result["chunks"][0]["parsed_summary"]["recovered_records"] == 1
 
 
 def test_single_shot_conversion_counts_a_bad_line_instead_of_raising(tmp_path: Path, monkeypatch) -> None:
@@ -950,6 +990,12 @@ def test_single_shot_conversion_counts_a_bad_line_instead_of_raising(tmp_path: P
     assert code == 0 and summary["invalid_json_lines"] == 1
 
 
+def test_record_destination_recovers_from_a_broken_record() -> None:
+    assert rc.record_destination(BROKEN_RR, "rr") == "117.139.1.2"
+    assert rc.record_destination('{"type":"ping","dst":"192.0.2.9"}\n', "rr") == "192.0.2.9"
+    assert rc.record_destination('{"type":"cycle-stop"}\n', "rr") is None
+
+
 # --- Repairing chunks rejected under the old rule -----------------------------
 
 
@@ -964,10 +1010,10 @@ def _rejected(targets: int = 184885, **overrides) -> dict:
 
 
 def test_a_chunk_rejected_only_for_one_bad_line_is_repaired() -> None:
-    marker, reasons = rc.repaired_marker(_rejected(), _rr_summary(184885, invalid=1), "2026-12-08T00:00:00+00:00")
+    marker, reasons = rc.repaired_marker(_rejected(), _rr_summary(184885, recovered=1), "2026-12-08T00:00:00+00:00")
     assert reasons == []
     assert marker["return_code"] == 0 and marker["validation_problems"] == []
-    assert marker["parsed_summary"]["invalid_json_lines"] == 1
+    assert marker["parsed_summary"]["recovered_records"] == 1
     assert marker["repaired_at"] == "2026-12-08T00:00:00+00:00"
     # The repaired marker must pass the same check a resuming worker applies.
     objects = {_marker_name(7): 10, _warts_name(7): 5}
@@ -976,7 +1022,7 @@ def test_a_chunk_rejected_only_for_one_bad_line_is_repaired() -> None:
 
 
 def test_repair_refuses_chunks_that_really_failed() -> None:
-    summary = _rr_summary(184885, invalid=1)
+    summary = _rr_summary(184885, recovered=1)
     for bad in (_rejected(scamper_return_code=1), _rejected(converter_return_code=2),
                 _rejected(return_code=rc.DESTINATION_COUNT_MISMATCH,
                           validation_problems=["decoded destination count does not match"])):
@@ -985,5 +1031,5 @@ def test_repair_refuses_chunks_that_really_failed() -> None:
 
 
 def test_repair_refuses_when_the_redecoded_output_still_fails() -> None:
-    marker, reasons = rc.repaired_marker(_rejected(), _rr_summary(184885, invalid=500), "t")
+    marker, reasons = rc.repaired_marker(_rejected(), _rr_summary(184885, recovered=500), "t")
     assert marker is None and reasons
