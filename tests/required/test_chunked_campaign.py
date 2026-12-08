@@ -5,6 +5,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/common"))
 import run_campaign as rc
 
@@ -893,6 +895,30 @@ def _rr_summary(targets: int, recovered: int = 0, invalid: int = 0, decoded: int
     return {"destination_count": decoded, "destination_address_families": {"ipv4": decoded},
             "record_route_requested_records": decoded, "recovered_records": recovered,
             "invalid_json_lines": invalid}
+
+
+# The same broken record as each converter build writes it on real data
+# (2026-12-06, asia-south1 RR chunk 7): both carry a nested "start" object among
+# the top-level fields; Debian's 20211212 build also spaces its separators.
+REAL_BROKEN_RR = {
+    "homebrew-20260105": (
+        '{"type":"ping","version":"0.4","method":"icmp-echo","src":"10.160.0.18","dst":"117.139.1.2",'
+        '"start":{"sec":1796519004,"usec":191232},"stop_reason":"done","ping_sent":1,'
+        '"flags":["v4rr","payload"],"responses":[{"from":"117.139.1.2","icmp_type":12,"icmp_co'
+        'de":0,"RR":["107.162.208.0","0.65.99.97","115.51.55],"no_responses":[],'
+        '"statistics":{"replies":0,"loss":1,"nerrs":1}}\n'),
+    "debian-20211212": (
+        '{"type":"ping", "version":"0.4", "method":"icmp-echo", "src":"10.160.0.18", "dst":"117.139.1.2", '
+        '"start":{"sec":1796519004,"usec":191232}, "ping_sent":1, "flags":["v4rr","payload"], '
+        '"responses":[{"from":"117.139.1.2", "seq":0, "icmp_type":12, "icmp_code":0, '
+        '"RR":["84.162.208.36","115.51.55.52","56.64.99.],"statistics":{"replies":1}}\n'),
+}
+
+
+@pytest.mark.parametrize("build", sorted(REAL_BROKEN_RR))
+def test_the_real_broken_record_is_recovered_from_either_converter_build(build) -> None:
+    recovered = rc.recover_malformed_record(REAL_BROKEN_RR[build], "rr")
+    assert recovered == {"type": "ping", "dst": "117.139.1.2", "flags": ["v4rr", "payload"]}
 
 
 def test_a_broken_rr_record_is_recovered_with_its_destination_and_flag() -> None:
