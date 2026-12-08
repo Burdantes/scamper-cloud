@@ -442,8 +442,8 @@ def test_a_chunked_run_asks_the_bucket_which_chunks_are_done(tmp_path: Path, mon
 
 
 class _Blob:
-    def __init__(self, name: str, size: int, text: str) -> None:
-        self.name, self.size, self._text = name, size, text
+    def __init__(self, name: str, size: int, text: str, generation: int = 1) -> None:
+        self.name, self.size, self._text, self.generation = name, size, text, generation
 
     def download_as_text(self) -> str:
         return self._text
@@ -918,6 +918,14 @@ def test_a_malformed_record_of_the_wrong_family_or_type_is_not_recovered() -> No
     assert rc.recover_malformed_record(v6, "rr") is None
 
 
+def test_a_nested_dst_is_never_taken_as_the_records_destination() -> None:
+    """Codex R2-1: the destination must be the record's own top-level field."""
+    nested = '{"type":"ping","responses":[{"dst":"198.51.100.1","RR":["1.2.3]}],"broken":\n'
+    assert rc.recover_malformed_record(nested, "rr") is None
+    no_rr = BROKEN_RR.replace('"RR":[', '"XX":[')
+    assert rc.recover_malformed_record(no_rr, "rr") is None
+
+
 def test_one_recovered_record_among_many_is_accepted() -> None:
     assert rc.decoded_result_problems("rr", _rr_summary(184885, recovered=1), 184885) == (0, [])
 
@@ -1033,3 +1041,13 @@ def test_repair_refuses_chunks_that_really_failed() -> None:
 def test_repair_refuses_when_the_redecoded_output_still_fails() -> None:
     marker, reasons = rc.repaired_marker(_rejected(), _rr_summary(184885, recovered=500), "t")
     assert marker is None and reasons
+
+
+def test_resume_rejects_a_repaired_marker_whose_warts_was_replaced() -> None:
+    """Codex R2-2: a repaired marker vouches for one warts generation only."""
+    marker, _ = rc.repaired_marker(_rejected(), _rr_summary(184885, recovered=1), "t")
+    marker["warts_object"] = {"name": _warts_name(7), "generation": 1}
+    objects = {_marker_name(7): 10, _warts_name(7): 5}
+    read = {_marker_name(7): marker}.__getitem__
+    assert rc.validated_completed_chunks(objects, read, PLAN, "rr", {_warts_name(7): 1}) == {7}
+    assert rc.validated_completed_chunks(objects, read, PLAN, "rr", {_warts_name(7): 2}) == set()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -73,7 +74,7 @@ def run(bucket, tmp_path, *, apply, destinations=None):
     return repair_chunks.repair(
         bucket, "runs/m/gcp/", workdir=tmp_path, apply=apply,
         decode=lambda warts, measurement: (summary(), TARGETS if destinations is None else destinations),
-        targets_for=lambda record: set(TARGETS),
+        targets_for=lambda record: list(TARGETS),
         now=lambda: "2026-12-08T00:00:00+00:00",
     )
 
@@ -129,23 +130,73 @@ def test_refuses_if_the_warts_is_replaced_while_being_checked(tmp_path: Path) ->
     assert report["not_repairable"][f"{STEM}.failed.json"] == ["warts changed while it was being checked"]
 
 
-@pytest.mark.parametrize("destinations, why", [
-    (TARGETS[:1] * len(TARGETS), "duplicate"),                      # Codex P18-3
-    (TARGETS[:-1] + ["203.0.113.9"], "not registered"),
-    (TARGETS[:-1], "decoded destinations"),
+@pytest.mark.parametrize("destinations", [
+    TARGETS[:1] * len(TARGETS),                       # duplicates (Codex P18-3)
+    TARGETS[:-1] + ["203.0.113.9"],                    # one unexpected
+    TARGETS[:-1],                                      # one missing
+    [f"198.51.100.{i}" for i in range(1, 11)],        # same size, another chunk (Codex R2-3)
 ])
-def test_refuses_when_destinations_are_not_exactly_the_registered_targets(tmp_path, destinations, why) -> None:
+def test_refuses_when_destinations_are_not_exactly_the_chunks_targets(tmp_path, destinations) -> None:
     bucket = bucket_with()
     report = run(bucket, tmp_path, apply=True, destinations=destinations)
     assert bucket.writes == []
-    assert any(why in reason for reason in report["not_repairable"][f"{STEM}.failed.json"])
+    assert any("differ" in reason for reason in report["not_repairable"][f"{STEM}.failed.json"])
 
 
-def test_registered_targets_are_verified_by_digest(tmp_path: Path) -> None:
-    targets = tmp_path / "targets.txt"
-    targets.write_text("\n".join(TARGETS) + "\n")
-    digest = hashlib.sha256(targets.read_bytes()).hexdigest()
-    load = repair_chunks.RegisteredTargets()
-    assert load({"target_source": str(targets), "normalized_target_sha256": digest}) == set(TARGETS)
+def _gnu_sort() -> bool:
+    try:
+        return "GNU" in subprocess.run(["sort", "--version"], capture_output=True, text=True).stdout
+    except OSError:
+        return False
+
+
+# Workers and the controller shuffle with GNU sort --random-source (Debian).
+needs_gnu_sort = pytest.mark.skipif(not _gnu_sort(), reason="needs GNU sort --random-source")
+
+
+def _target_file(tmp_path: Path) -> tuple[Path, str]:
+    targets = tmp_path / "registered.txt"
+    targets.write_text("".join(f"10.0.{i // 250}.{i % 250}\n" for i in range(10)))
+    return targets, hashlib.sha256(targets.read_bytes()).hexdigest()
+
+
+def _chunk_record(tmp_path: Path, chunk: int = 2) -> dict:
+    targets, digest = _target_file(tmp_path)
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    fingerprint, chunks = rc.rebuild_chunk_targets(targets, digest, 4, "rr", reference)
+    return {"target_source": str(targets), "normalized_target_sha256": digest, "chunk_size": 4,
+            "measurement": "rr", "plan_fingerprint": fingerprint, "chunk": chunk,
+            "shuffled_target_sha256": rc.sha256_file(chunks[chunk - 1]),
+            "_expected": chunks[chunk - 1].read_text().split()}
+
+
+@needs_gnu_sort
+def test_chunk_targets_rebuild_the_workers_exact_chunk(tmp_path: Path) -> None:
+    record = _chunk_record(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    assert repair_chunks.ChunkTargets(work)(record) == record["_expected"]
+
+
+@needs_gnu_sort
+def test_chunk_targets_reject_any_mismatch(tmp_path: Path) -> None:
+    record = _chunk_record(tmp_path)
+    for bad in ({"normalized_target_sha256": "0" * 64}, {"shuffled_target_sha256": "0" * 64},
+                {"plan_fingerprint": "bbbbbbbbbbbb"}, {"chunk": 99}):
+        work = tmp_path / f"w{len(list(tmp_path.iterdir()))}"
+        work.mkdir()
+        with pytest.raises(ValueError):
+            repair_chunks.ChunkTargets(work)({**record, **bad})
+
+
+@needs_gnu_sort
+def test_a_cache_hit_still_checks_the_records_own_digest(tmp_path: Path) -> None:
+    """Codex R2-new: same path, conflicting digest must not reuse the first list."""
+    record = _chunk_record(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    targets = repair_chunks.ChunkTargets(work)
+    targets(record)
     with pytest.raises(ValueError, match="does not match"):
-        repair_chunks.RegisteredTargets()({"target_source": str(targets), "normalized_target_sha256": "0" * 64})
+        targets({**record, "normalized_target_sha256": "0" * 64})

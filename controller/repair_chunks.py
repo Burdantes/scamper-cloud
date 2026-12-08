@@ -10,10 +10,11 @@ standard RR chunks.
 For every ``.failed.json`` under a run prefix this decodes the uploaded warts
 again (exactly the listed version) with the worker's own converter. It writes
 the commit marker the chunk should have had only if ``run_campaign.repaired_marker``
-accepts the result and the decoded destinations are exactly the chunk's number
-of distinct targets, all from the registered target list (verified against the
-record's normalized_target_sha256). The marker records the warts generation it
-vouches for. Nothing is re-measured, a chunk that failed for any other reason
+accepts the result and the decoded destinations are exactly the chunk's own
+targets, rebuilt from the registered target file and verified against the
+record's normalized_target_sha256 and shuffled_target_sha256. The marker records
+the warts generation it vouches for, which resume then enforces. --apply
+refuses while any campaign is running. Nothing is re-measured, a chunk that failed for any other reason
 is left alone, and an existing object is never overwritten. Dry run unless
 --apply.
 
@@ -28,8 +29,10 @@ import argparse
 import gzip
 import hashlib
 import json
+import subprocess
 import sys
 import tempfile
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -99,37 +102,60 @@ def decode_with_worker_converter(warts: Path, measurement: str) -> tuple[dict[st
     return (summary if code == 0 else None), destinations
 
 
-class RegisteredTargets:
-    """The normalized target list a chunk was cut from, verified by its digest."""
+class ChunkTargets:
+    """The exact target list of one chunk, rebuilt the way its worker built it.
 
-    def __init__(self) -> None:
-        self._cache: dict[str, set[str]] = {}
+    The registered target file is verified against the record's
+    normalized_target_sha256 (every record, even on a cache hit), the plan
+    fingerprint must match, and the rebuilt chunk must hash to the record's
+    shuffled_target_sha256. Any mismatch raises; nothing is guessed.
+    """
 
-    def __call__(self, record: dict[str, Any]) -> set[str]:
+    def __init__(self, workdir: Path) -> None:
+        self._workdir = workdir
+        self._plans: dict[tuple[str, str, int, str], tuple[str, list[Path]]] = {}
+
+    def __call__(self, record: dict[str, Any]) -> list[str]:
         path, digest = record.get("target_source"), record.get("normalized_target_sha256")
-        if not path or not digest:
-            raise ValueError("record names no target_source / normalized_target_sha256")
-        if path not in self._cache:
-            data = Path(path).read_bytes()
-            if hashlib.sha256(data).hexdigest() != digest:
+        chunk_size, measurement = record.get("chunk_size"), record.get("measurement")
+        if not path or not digest or not chunk_size or not measurement:
+            raise ValueError("record lacks target_source / normalized_target_sha256 / chunk_size")
+        key = (path, digest, chunk_size, measurement)
+        if key not in self._plans:
+            if hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest:
                 raise ValueError(f"{path} does not match normalized_target_sha256 {digest}")
-            self._cache[path] = set(data.decode().split())
-        return self._cache[path]
+            plan_dir = self._workdir / f"plan-{len(self._plans)}"
+            plan_dir.mkdir()
+            self._plans[key] = rc.rebuild_chunk_targets(Path(path), digest, chunk_size, measurement, plan_dir)
+        fingerprint, chunks = self._plans[key]
+        if fingerprint != record.get("plan_fingerprint"):
+            raise ValueError(f"rebuilt plan {fingerprint} != record plan {record.get('plan_fingerprint')}")
+        index = record.get("chunk")
+        if type(index) is not int or not 1 <= index <= len(chunks):
+            raise ValueError(f"chunk {index!r} is not in the rebuilt plan of {len(chunks)} chunks")
+        chunk = chunks[index - 1]
+        if rc.sha256_file(chunk) != record.get("shuffled_target_sha256"):
+            raise ValueError("rebuilt chunk does not match shuffled_target_sha256")
+        return chunk.read_text(encoding="utf-8").split()
 
 
-def coverage_problems(destinations: list[str], targets: set[str], target_count: int) -> list[str]:
-    """Why the decoded destinations are not exactly target_count distinct registered targets."""
-    problems = []
-    distinct = set(destinations)
-    if len(destinations) != target_count:
-        problems.append(f"{len(destinations)} decoded destinations != {target_count} targets")
-    if len(distinct) != len(destinations):
-        problems.append(f"{len(destinations) - len(distinct)} duplicate destinations")
-    unregistered = distinct - targets
-    if unregistered:
-        problems.append(f"{len(unregistered)} destinations are not registered targets, "
-                        f"e.g. {sorted(unregistered)[:3]}")
-    return problems
+def coverage_problems(destinations: list[str], chunk_targets: list[str]) -> list[str]:
+    """Why the decoded destinations are not exactly this chunk's targets."""
+    if Counter(destinations) == Counter(chunk_targets):
+        return []
+    missing = Counter(chunk_targets) - Counter(destinations)
+    extra = Counter(destinations) - Counter(chunk_targets)
+    return [f"decoded destinations differ from the chunk's targets: "
+            f"{sum(missing.values())} missing, {sum(extra.values())} unexpected or duplicate"]
+
+
+def active_campaigns() -> list[str]:
+    """Campaign units still running; their workers may write the prefix being repaired."""
+    result = subprocess.run(
+        ["systemctl", "list-units", "scamper-campaign-*", "--state=active",
+         "--no-legend", "--plain"], capture_output=True, text=True, check=True,
+    )
+    return [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
 
 
 def repair(
@@ -139,10 +165,10 @@ def repair(
     workdir: Path,
     apply: bool,
     decode: Callable[[Path, str], tuple[dict[str, Any] | None, list[str]]] = decode_with_worker_converter,
-    targets_for: Callable[[dict[str, Any]], set[str]] | None = None,
+    targets_for: Callable[[dict[str, Any]], list[str]] | None = None,
     now: Callable[[], str] = lambda: datetime.now(timezone.utc).isoformat(),
 ) -> dict[str, Any]:
-    targets_for = targets_for or RegisteredTargets()
+    targets_for = targets_for or ChunkTargets(workdir)
     objects = bucket.objects(prefix)
     report: dict[str, Any] = {
         "prefix": prefix, "applied": apply, "repairable": [],
@@ -168,7 +194,7 @@ def repair(
         marker, reasons = rc.repaired_marker(record, summary, now())
         if marker is not None:
             try:
-                reasons = coverage_problems(destinations, targets_for(record), record["target_count"])
+                reasons = coverage_problems(destinations, targets_for(record))
             except (OSError, ValueError) as error:
                 reasons = [f"target list unavailable: {error}"]
         if reasons:
@@ -192,6 +218,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bucket", default=DEFAULT_BUCKET)
     parser.add_argument("--apply", action="store_true", help="write the markers")
     args = parser.parse_args(argv)
+    if args.apply:
+        # Repair's final generation check and the marker write are two calls;
+        # no worker may be writing while they run.
+        running = active_campaigns()
+        if running:
+            raise SystemExit(f"refusing --apply while campaigns run: {running}")
     with tempfile.TemporaryDirectory(prefix="repair-chunks-") as workdir:
         report = repair(GcsBucket(args.bucket), args.prefix, workdir=Path(workdir), apply=args.apply)
     print(json.dumps(report, indent=2))

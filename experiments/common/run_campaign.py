@@ -191,27 +191,31 @@ _RECORD_FLAGS = re.compile(r'"flags":\[([^\]]*)\]')
 
 
 def recover_malformed_record(raw_line: str, measurement: str) -> dict[str, Any] | None:
-    """Type, destination and flags of a malformed line, if it is this measurement's record.
+    """Destination and flags of a malformed line that is the one known converter defect.
 
-    sc_warts2json writes invalid JSON for some rare replies (an RR ping answered
-    by ICMP parameter-problem quoting a garbled RR option), but the record's
-    leading fields are still intact. A malformed line counts toward the targets
-    only when it is recognisably the expected record type with a destination of
-    the expected address family; anything else is unaccounted for.
+    sc_warts2json writes invalid JSON for an RR ping answered by ICMP
+    parameter-problem quoting a garbled RR option: the reply's RR address list
+    is cut off mid-string. Everything before "responses" is the record's own
+    top-level fields and is intact. Only that defect is recovered: an RR
+    measurement's ping record, carrying an RR list, whose top-level (not
+    nested) dst is an IPv4 address. Any other malformed line is unaccounted for.
     """
-    type_match = _RECORD_TYPE.match(raw_line)
-    dst_match = _RECORD_DST.search(raw_line)
-    if not type_match or not dst_match:
+    if measurement != "rr" or '"RR":[' not in raw_line:
         return None
-    if type_match.group(1) != MEASUREMENT_RECORD_TYPES.get(measurement):
+    head = raw_line.split('"responses"', 1)[0]
+    if "{" in head.lstrip()[1:]:
+        return None  # the top-level fields must not contain a nested object
+    type_match = _RECORD_TYPE.match(head)
+    dst_match = _RECORD_DST.search(head)
+    if not type_match or not dst_match or type_match.group(1) != MEASUREMENT_RECORD_TYPES["rr"]:
         return None
     try:
         version = ipaddress.ip_address(dst_match.group(1)).version
     except ValueError:
         return None
-    if version != MEASUREMENT_FAMILIES.get(measurement):
+    if version != MEASUREMENT_FAMILIES["rr"]:
         return None
-    flags_match = _RECORD_FLAGS.search(raw_line)
+    flags_match = _RECORD_FLAGS.search(head)
     flags = re.findall(r'"([^"]+)"', flags_match.group(1)) if flags_match else []
     return {"type": type_match.group(1), "dst": dst_match.group(1), "flags": flags}
 
@@ -456,6 +460,25 @@ def chunk_target_file(
     return chunks
 
 
+def rebuild_chunk_targets(
+    target_file: Path, normalized_sha256: str, chunk_size: int, measurement: str,
+    workdir: Path,
+) -> tuple[str, list[Path]]:
+    """Reproduce a worker's chunk files: same plan seed, same shuffle, same split.
+
+    Returns the plan fingerprint and the chunk files. Callers must still check
+    a chunk against the shuffled_target_sha256 its record carries; a different
+    sort or Python build would change the order, and that check catches it.
+    """
+    fingerprint, seed = chunk_plan(normalized_sha256, chunk_size, measurement)
+    shuffled = workdir / f"{measurement}.plan-{fingerprint}.shuffled.txt"
+    shuffle_targets(target_file, shuffled, seed=seed)
+    chunks = chunk_target_file(shuffled, chunk_size, workdir / "rebuilt", measurement,
+                               f".plan-{fingerprint}")
+    shuffled.unlink(missing_ok=True)
+    return fingerprint, chunks
+
+
 def convert_chunk_to_jsonl(
     warts_path: Path, jsonl_path: Path, measurement: str, stderr_path: Path
 ) -> tuple[int, str, dict[str, Any] | None]:
@@ -523,6 +546,7 @@ def validated_completed_chunks(
     read_marker: Callable[[str], dict[str, Any]],
     fingerprint: str,
     measurement: str,
+    object_generations: dict[str, int] | None = None,
 ) -> set[int]:
     """Chunks of this plan with a commit marker that checks out.
 
@@ -554,6 +578,12 @@ def validated_completed_chunks(
                 and marker.get("plan_fingerprint") == fingerprint
                 and marker.get("chunk") == index
             )
+            # A repaired marker vouches for one exact warts version; a
+            # replacement written later is not covered by it.
+            pinned = marker.get("warts_object")
+            if pinned and object_generations is not None:
+                if pinned.get("name") != warts or object_generations.get(warts) != pinned.get("generation"):
+                    identity_ok = False
             target_count = marker.get("target_count")
             _code, problems = decoded_result_problems(
                 measurement, marker.get("parsed_summary"), target_count
@@ -590,6 +620,7 @@ def bucket_completed_chunks(prefix_uri: str, fingerprint: str, measurement: str)
         lambda name: json.loads(blobs[name].download_as_text()),
         fingerprint,
         measurement,
+        {name: blob.generation for name, blob in blobs.items()},
     )
     print(f"CHUNK_RESUME {prefix_uri} plan={fingerprint} committed={sorted(done)}", flush=True)
     return done
