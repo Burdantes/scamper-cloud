@@ -185,9 +185,6 @@ def flags_for(record: dict[str, Any]) -> set[str]:
 
 # The sc_warts2json record type each measurement produces.
 MEASUREMENT_RECORD_TYPES = {"trace": "trace", "trace6": "trace", "rr": "ping"}
-_RECORD_TYPE = re.compile(r'^\s*\{"type":"([a-z0-9-]+)"')
-_RECORD_DST = re.compile(r'"dst":"([0-9A-Fa-f:.]+)"')
-_RECORD_FLAGS = re.compile(r'"flags":\[([^\]]*)\]')
 
 
 def recover_malformed_record(raw_line: str, measurement: str) -> dict[str, Any] | None:
@@ -202,22 +199,28 @@ def recover_malformed_record(raw_line: str, measurement: str) -> dict[str, Any] 
     """
     if measurement != "rr" or '"RR":[' not in raw_line:
         return None
-    head = raw_line.split('"responses"', 1)[0]
-    if "{" in head.lstrip()[1:]:
-        return None  # the top-level fields must not contain a nested object
-    type_match = _RECORD_TYPE.match(head)
-    dst_match = _RECORD_DST.search(head)
-    if not type_match or not dst_match or type_match.group(1) != MEASUREMENT_RECORD_TYPES["rr"]:
+    # Everything before the "responses" key is the record's own top-level
+    # fields (nested "start" included); closing it makes it parseable, which
+    # reads the true top-level dst and never one nested inside a reply.
+    head, separator, _rest = raw_line.partition('"responses"')
+    if not separator:
         return None
     try:
-        version = ipaddress.ip_address(dst_match.group(1)).version
-    except ValueError:
+        fields = json.loads(head.rstrip().rstrip(",") + "}")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(fields, dict) or fields.get("type") != MEASUREMENT_RECORD_TYPES["rr"]:
+        return None
+    destination = fields.get("dst")
+    try:
+        version = ipaddress.ip_address(destination).version
+    except (TypeError, ValueError):
         return None
     if version != MEASUREMENT_FAMILIES["rr"]:
         return None
-    flags_match = _RECORD_FLAGS.search(head)
-    flags = re.findall(r'"([^"]+)"', flags_match.group(1)) if flags_match else []
-    return {"type": type_match.group(1), "dst": dst_match.group(1), "flags": flags}
+    flags = fields.get("flags")
+    flags = [str(flag) for flag in flags] if isinstance(flags, list) else []
+    return {"type": fields["type"], "dst": destination, "flags": flags}
 
 
 def record_destination(raw_line: str, measurement: str) -> str | None:
